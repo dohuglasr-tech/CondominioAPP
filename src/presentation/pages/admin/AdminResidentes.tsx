@@ -6,7 +6,10 @@ import { formatAlicuotaPct, parseAlicuotaInput, getAlicuotaDecimal, getAlicuotaP
 import { useAuth } from '../../../application/contexts/AuthContext'
 import { useBcvRate } from '../../../data/useBcvRate'
 import { obtenerTodosLosSaldosAFavor, SaldoApartamento } from '../../../data/saldoFavorService'
-import { obtenerDeudasMora, DeudaMoraItem, TASA_RIESGO_CONFIG } from '../../../data/moraService'
+import { obtenerDeudasMora, DeudaMoraItem, DesgloseConceptoItem, TASA_RIESGO_CONFIG } from '../../../data/moraService'
+import { MESES_NOMBRES } from '../../../data/calendarioDeudasService'
+import { ItemPagoManualTarget } from '../../../data/pagoManualItemService'
+import { MarcarPagoIndividualModal, MarcarPagoSummary } from '../../components/MarcarPagoIndividualModal'
 import { RetirarSaldoModal } from '../../components/RetirarSaldoModal'
 import { AbonarSaldoModal } from '../../components/AbonarSaldoModal'
 import { CompensarDeudaModal } from '../../components/CompensarDeudaModal'
@@ -118,6 +121,8 @@ export const AdminResidentes: React.FC = () => {
   const [solvenciaParaEmail, setSolvenciaParaEmail] = useState<DatosCartaSolvencia | null>(null)
   const [cargandoSolvenciaEmail, setCargandoSolvenciaEmail] = useState(false)
   const [residenteParaSolvencia, setResidenteParaSolvencia] = useState<Residente | null>(null)
+  const [itemParaPagar, setItemParaPagar] = useState<ItemPagoManualTarget | null>(null)
+  const [pagoModalOpen, setPagoModalOpen] = useState(false)
   const [busqueda, setBusqueda] = useState('')
   const [filtroTipo, setFiltroTipo] = useState<'todos' | 'con_deuda' | 'solventes' | 'con_usuario' | 'ph'>('todos')
   const [tabActiva, setTabActiva] = useState<'deudas' | 'recibos' | 'pagos' | 'datos'>('deudas')
@@ -295,17 +300,17 @@ export const AdminResidentes: React.FC = () => {
 
       setResidentes(listaFormateada)
 
-      // Si había uno seleccionado, refrescar su data
-      if (selected) {
-        const act = listaFormateada.find(x => x.id === selected.id)
-        if (act) setSelected(act)
-      }
+      // Si había uno seleccionado, refrescar su data sin depender de cierres antiguos
+      setSelected((prev) => {
+        if (!prev) return null
+        return listaFormateada.find((x) => x.id === prev.id) ?? prev
+      })
     } catch (err) {
       console.error('[AdminResidentes] Error cargando residentes:', err)
     } finally {
       setLoading(false)
     }
-  }, [selected, tasaBcvValida])
+  }, [tasaBcvValida])
 
   useEffect(() => {
     cargarResidentes()
@@ -853,6 +858,74 @@ export const AdminResidentes: React.FC = () => {
     } finally {
       setEnviandoResetAptoId(null)
     }
+  }
+
+  const abrirModalPagoDesdeDesglose = (item: DesgloseConceptoItem) => {
+    if (!selected) return
+
+    let target: ItemPagoManualTarget
+    if (item.categoria === 'recibo_mes') {
+      const reciboId = item.id.replace(/^rec-/, '')
+      const recMatch = selected.recibos_emitidos.find((r) => r.id === reciboId)
+      target = {
+        tipo: 'recibo_mes',
+        itemId: item.id,
+        label: item.label,
+        monto: item.monto,
+        moneda: item.moneda,
+        reciboId,
+        mesFacturado: recMatch?.mes_facturado,
+        descripcion: item.detalle || item.descripcion,
+      }
+    } else if (item.categoria === 'cuota_especial') {
+      const esHistCuota =
+        item.id === 'cable_viajero' || item.id === 'guaya' || item.id === 'arreglo'
+      target = {
+        tipo: 'cuota_especial',
+        itemId: item.id,
+        label: item.label,
+        monto: item.monto,
+        moneda: item.moneda,
+        columnaId: item.columnaId,
+        anio: item.anio,
+        claveHistorica: esHistCuota ? (item.id as 'cable_viajero' | 'guaya' | 'arreglo') : undefined,
+        descripcion: item.descripcion || item.detalle,
+      }
+    } else {
+      target = {
+        tipo: 'deuda_anterior',
+        itemId: item.id,
+        label: item.label,
+        monto: item.monto,
+        moneda: item.moneda,
+        claveHistorica: item.id === 'deuda_anterior_usd' ? 'deuda_anterior_usd' : 'deuda_2025',
+        descripcion: item.detalle || item.descripcion,
+      }
+    }
+
+    setItemParaPagar(target)
+    setPagoModalOpen(true)
+  }
+
+  const abrirModalPagoDesdeRecibo = (rec: ReciboGeneradoItem) => {
+    const parts = (rec.mes_facturado || '').split('-')
+    const anio = parts[0] || String(new Date().getFullYear())
+    const mesNum = parseInt(parts[1], 10) || 1
+    const mesNombre = MESES_NOMBRES[mesNum - 1] || parts[1] || ''
+    const esReciboBs =
+      (anio === '2026' && mesNum <= 2) ||
+      (Number(rec.total_usd || 0) <= 0 && Number(rec.total_bs || 0) > 0)
+
+    setItemParaPagar({
+      tipo: 'recibo_mes',
+      itemId: `rec-${rec.id}`,
+      reciboId: rec.id,
+      mesFacturado: rec.mes_facturado,
+      label: `Recibo ${mesNombre} ${anio}`.trim(),
+      monto: esReciboBs ? Number(rec.total_bs || 0) : Number(rec.total_usd || 0),
+      moneda: esReciboBs ? 'BS' : 'USD',
+    })
+    setPagoModalOpen(true)
   }
 
   // ── Conteo para filtros ──────
@@ -2156,20 +2229,45 @@ export const AdminResidentes: React.FC = () => {
                         </div>
                       </div>
 
-                      <div style={{ textAlign: 'right' }}>
-                        <div style={{ color: '#fff', fontSize: '15px', fontWeight: 800 }}>
-                          {item.moneda === 'USD' ? `$${item.monto.toFixed(2)} USD` : `Bs. ${item.monto.toLocaleString('es-VE', { minimumFractionDigits: 2 })}`}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                        <div style={{ textAlign: 'right' }}>
+                          <div style={{ color: '#fff', fontSize: '15px', fontWeight: 800 }}>
+                            {item.moneda === 'USD' ? `$${item.monto.toFixed(2)} USD` : `Bs. ${item.monto.toLocaleString('es-VE', { minimumFractionDigits: 2 })}`}
+                          </div>
+                          <span style={{
+                            fontSize: '10px',
+                            fontWeight: 700,
+                            backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                            color: '#ef4444',
+                            padding: '1px 6px',
+                            borderRadius: '4px'
+                          }}>
+                            PENDIENTE
+                          </span>
                         </div>
-                        <span style={{
-                          fontSize: '10px',
-                          fontWeight: 700,
-                          backgroundColor: 'rgba(239, 68, 68, 0.15)',
-                          color: '#ef4444',
-                          padding: '1px 6px',
-                          borderRadius: '4px'
-                        }}>
-                          PENDIENTE
-                        </span>
+
+                        <button
+                          type="button"
+                          onClick={() => abrirModalPagoDesdeDesglose(item)}
+                          title={`Marcar "${item.label}" como pagado manualmente y enviar comprobante`}
+                          style={{
+                            backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                            color: '#34d399',
+                            border: '1px solid rgba(16, 185, 129, 0.4)',
+                            borderRadius: '8px',
+                            padding: '6px 11px',
+                            fontSize: '11.5px',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          <span>✓</span>
+                          <span>Marcar Pagado</span>
+                        </button>
                       </div>
                     </div>
                   ))}
@@ -2288,7 +2386,7 @@ export const AdminResidentes: React.FC = () => {
                         </p>
                       </div>
 
-                      <div style={{ textAlign: 'right', display: 'flex', alignItems: 'center', gap: '12px' }}>
+                      <div style={{ textAlign: 'right', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                         <div>
                           <div style={{ color: '#fff', fontSize: '14px', fontWeight: 800 }}>
                             {rec.total_usd > 0 ? `$${rec.total_usd.toFixed(2)} USD` : ''}
@@ -2307,6 +2405,31 @@ export const AdminResidentes: React.FC = () => {
                         }}>
                           {rec.estado.toUpperCase()}
                         </span>
+
+                        {!esPagado && (
+                          <button
+                            type="button"
+                            onClick={() => abrirModalPagoDesdeRecibo(rec)}
+                            title={`Marcar recibo ${rec.mes_facturado} como pagado manualmente y enviar comprobante`}
+                            style={{
+                              backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                              color: '#34d399',
+                              border: '1px solid rgba(16, 185, 129, 0.4)',
+                              borderRadius: '7px',
+                              padding: '5px 10px',
+                              fontSize: '11.5px',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            <span>✓</span>
+                            <span>Marcar Pagado</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   )
@@ -2990,6 +3113,49 @@ export const AdminResidentes: React.FC = () => {
           null
         }
       />
+
+      {/* Modal para Marcar Pago Individual Manual y Enviar Comprobante */}
+      {selected && (
+        <MarcarPagoIndividualModal
+          isOpen={pagoModalOpen}
+          onClose={() => {
+            setPagoModalOpen(false)
+            setItemParaPagar(null)
+          }}
+          onPaymentRecorded={(summary: MarcarPagoSummary) => {
+            const extraCorreo = summary.emailEnviado
+              ? ` Comprobante enviado a ${summary.emailEnviado}.`
+              : summary.emailError
+                ? ` El pago quedó guardado, pero falló el correo (${summary.emailError}).`
+                : ''
+            setDeleteMessage({
+              type: 'success',
+              text: `✓ Pago manual registrado para "${summary.conceptoLabel}" (Ref: ${summary.referencia}).${extraCorreo}`,
+            })
+            cargarResidentes(true)
+          }}
+          item={itemParaPagar}
+          apartamento={{
+            id: selected.apartamento_id,
+            numero: selected.apartamento,
+            alicuota: selected.alicuota,
+            propietarioNombre: selected.propietario.nombre,
+            emailRegistrado: selected.propietario.email || selected.inquilino?.email || null,
+          }}
+          edificio={{
+            nombre: config?.nombre_edificio || 'Condominio Domus',
+            rif: config?.rif,
+            direccion: config?.direccion,
+            emailContacto: config?.email_contacto,
+            banco: config?.banco,
+            cuentaBancaria: config?.cuenta_bancaria,
+            titularCuenta: config?.titular_cuenta,
+          }}
+          tasaBcv={tasaBcvValida}
+          autorNombre={perfil?.nombre_completo || 'Administrador'}
+          autorEmail={user?.email || null}
+        />
+      )}
     </div>
   )
 }

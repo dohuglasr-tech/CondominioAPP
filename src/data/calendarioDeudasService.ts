@@ -4,7 +4,7 @@ import { registrarEventoAuditoria } from './auditoriaService'
 import { obtenerTodosLosSaldosAFavor } from './saldoFavorService'
 import { compararApartamentos } from '../utils/alicuota'
 import { encodePagoMeta, PagoDomusMeta } from '../utils/pagoMeta'
-import { clasificarCuotaExtraordinaria, obtenerFechaHoyLocalIso } from './moraService'
+import { clasificarCuotaExtraordinaria, obtenerFechaHoyLocalIso, resolverDeudaBase2025DesdeMora } from './moraService'
 import { fetchAllSupabasePages } from './supabasePagination'
 import { getHoyVE } from '../utils/fechaVE'
 import { getTasaBcvNumerica } from '../utils/tasaBcvHelper'
@@ -839,7 +839,7 @@ export async function obtenerMatrizCalendario(
 
           const es2026 = anioSeleccionado === 2026
           const esMoraSolventada = moraRow?.estado === 'solventado'
-          const deudaBase2025 = (es2026 && !esMoraSolventada) ? Number(conceptosHist.deuda_2025 || (moraRow?.monto_bs && !conceptosHist.deuda_2025 ? moraRow.monto_bs : 0)) : 0
+          const deudaBase2025 = es2026 ? resolverDeudaBase2025DesdeMora(conceptosHist, moraRow) : 0
           const cableViajero = (es2026 && !esMoraSolventada) ? Number(conceptosHist.cable_viajero || 0) : 0
           const guaya = (es2026 && !esMoraSolventada) ? Number(conceptosHist.guaya || 0) : 0
           const arreglo = (es2026 && !esMoraSolventada) ? Number(conceptosHist.arreglo || 0) : 0

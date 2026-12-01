@@ -1801,5 +1801,240 @@ export function generarHtmlNotificacionGlobal(params: {
 </html>`
 }
 
+// ── 8. COMPROBANTE DE PAGO INDIVIDUAL POR ÍTEM (RECIBO, CUOTA EXTRA O DEUDA) ──
+export interface DatosEmailComprobanteItem {
+  destinatarioEmail: string
+  tipoConcepto: 'recibo_mes' | 'cuota_especial' | 'deuda_anterior'
+  conceptoLabel: string
+  conceptoDescripcion?: string | null
+  apartamentoNumero: string
+  propietarioNombre?: string | null
+  edificioNombre?: string
+  rifEdificio?: string | null
+  montoUsd: number
+  montoBs: number
+  monedaOriginal: 'USD' | 'BS'
+  tasaBcv?: number | null
+  referencia: string
+  metodoPago: string
+  fechaPago: string
+  fechaHoraRegistroIso?: string | null
+  notaAdmin?: string | null
+  reciboId?: string | null
+  incluyePdfAdjunto?: boolean
+  portalUrl?: string
+}
+
+const TIPO_COMPROBANTE_META: Record<
+  DatosEmailComprobanteItem['tipoConcepto'],
+  { etiqueta: string; prefijoAsunto: string; colorBadge: string }
+> = {
+  recibo_mes: {
+    etiqueta: 'Recibo Mensual de Condominio',
+    prefijoAsunto: 'Comprobante de Pago',
+    colorBadge: '#38bdf8',
+  },
+  cuota_especial: {
+    etiqueta: 'Cuota Especial / Extraordinaria',
+    prefijoAsunto: 'Comprobante de Pago (Cuota Extraordinaria)',
+    colorBadge: '#a78bfa',
+  },
+  deuda_anterior: {
+    etiqueta: 'Deuda Anterior / Histórica',
+    prefijoAsunto: 'Comprobante de Pago (Deuda Anterior)',
+    colorBadge: '#fbbf24',
+  },
+}
+
+/**
+ * Genera el HTML del comprobante/recibo de pago específico para un ítem individual
+ * marcado manualmente como pagado por la administración.
+ */
+export function generarHtmlComprobantePagoItem(
+  datos: DatosEmailComprobanteItem
+): { subject: string; html: string } {
+  const meta = TIPO_COMPROBANTE_META[datos.tipoConcepto] || TIPO_COMPROBANTE_META.recibo_mes
+  const edificio = datos.edificioNombre?.trim() || DEFAULT_EDIFICIO
+  const portal = datos.portalUrl || getBasePortalUrl()
+  const aptoEsc = escapeHtmlEmail(datos.apartamentoNumero)
+  const propEsc = escapeHtmlEmail(
+    datos.propietarioNombre?.trim() || `Copropietario del Apto. ${datos.apartamentoNumero}`
+  )
+  const conceptoEsc = escapeHtmlEmail(datos.conceptoLabel)
+  const descEsc = datos.conceptoDescripcion ? escapeHtmlEmail(datos.conceptoDescripcion) : ''
+  const edificioEsc = escapeHtmlEmail(edificio)
+  const rifEsc = datos.rifEdificio ? escapeHtmlEmail(datos.rifEdificio) : ''
+  const refEsc = escapeHtmlEmail(datos.referencia)
+  const metodoEsc = escapeHtmlEmail(datos.metodoPago)
+  const fechaPagoEsc = escapeHtmlEmail(datos.fechaPago)
+  const registroFmt = datos.fechaHoraRegistroIso
+    ? escapeHtmlEmail(new Date(datos.fechaHoraRegistroIso).toLocaleString('es-VE'))
+    : ''
+  const notaEsc = datos.notaAdmin?.trim() ? escapeHtmlEmail(datos.notaAdmin.trim()) : ''
+
+  const tasaUsada = getTasaBcvNumerica(datos.tasaBcv)
+  const linkPortal = datos.reciboId
+    ? `${portal}/descargar-recibo/${encodeURIComponent(datos.reciboId)}`
+    : `${portal}/recibos`
+
+  const subject = `✅ ${meta.prefijoAsunto} — ${datos.conceptoLabel} | Apto. ${datos.apartamentoNumero}`
+
+  const montoPrincipal =
+    datos.monedaOriginal === 'USD'
+      ? `$ ${fmtUsd(datos.montoUsd)} USD`
+      : `Bs. ${fmtBs(datos.montoBs)}`
+  const montoSecundario =
+    datos.monedaOriginal === 'USD'
+      ? `≈ Bs. ${fmtBs(datos.montoBs)} (Tasa BCV: ${fmtBs(tasaUsada)} Bs/$)`
+      : `≈ $ ${fmtUsd(datos.montoUsd)} USD (Tasa BCV: ${fmtBs(tasaUsada)} Bs/$)`
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtmlEmail(subject)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#070b14;font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#e2e8f0;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#070b14;padding:28px 14px;">
+    <tr>
+      <td align="center">
+        <table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background-color:#111827;border-radius:18px;border:1px solid #1e293b;overflow:hidden;box-shadow:0 20px 44px rgba(0,0,0,0.65);">
+          <tr>
+            <td style="background:linear-gradient(135deg,#064e3b 0%,#0f172a 100%);padding:28px 24px;text-align:center;border-bottom:2px solid #10b981;">
+              <div style="display:inline-block;background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.5);color:#34d399;border-radius:999px;padding:4px 14px;font-size:11px;font-weight:800;letter-spacing:0.8px;text-transform:uppercase;margin-bottom:10px;">
+                ✓ PAGO REGISTRADO Y VALIDADO
+              </div>
+              <h1 style="margin:0;color:#ffffff;font-size:20px;font-weight:900;letter-spacing:-0.3px;">
+                ${edificioEsc}
+              </h1>
+              ${rifEsc ? `<div style="font-size:11.5px;color:#94a3b8;margin-top:3px;">RIF: ${rifEsc}</div>` : ''}
+              <div style="margin-top:10px;display:inline-block;background:rgba(15,23,42,0.75);border:1px solid ${meta.colorBadge}55;color:${meta.colorBadge};font-size:11.5px;font-weight:700;padding:4px 12px;border-radius:8px;">
+                ${escapeHtmlEmail(meta.etiqueta)}
+              </div>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:26px 24px;">
+              <p style="margin:0 0 14px;font-size:15px;color:#f8fafc;line-height:1.5;">
+                Estimado(a) <strong>${propEsc}</strong>,
+              </p>
+              <p style="margin:0 0 20px;font-size:13.5px;color:#cbd5e1;line-height:1.6;">
+                La Administración confirma que el pago correspondiente al siguiente concepto del <strong>Apartamento ${aptoEsc}</strong> ha sido registrado manualmente y acreditado como <strong style="color:#34d399;">PAGADO</strong>:
+              </p>
+
+              <table width="100%" cellpadding="0" cellspacing="0" style="background:#090d16;border:1px solid #1e293b;border-radius:14px;overflow:hidden;margin-bottom:20px;">
+                <tr>
+                  <td style="padding:16px 18px;border-bottom:1px solid #1e293b;">
+                    <div style="font-size:10.5px;color:#64748b;text-transform:uppercase;font-weight:700;letter-spacing:0.6px;">Concepto Pagado</div>
+                    <div style="font-size:16px;color:#ffffff;font-weight:800;margin-top:4px;">${conceptoEsc}</div>
+                    ${descEsc ? `<div style="font-size:12px;color:#94a3b8;margin-top:4px;">${descEsc}</div>` : ''}
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:16px 18px;border-bottom:1px solid #1e293b;background:rgba(16,185,129,0.06);">
+                    <div style="font-size:10.5px;color:#34d399;text-transform:uppercase;font-weight:700;letter-spacing:0.6px;">Monto Cancelado</div>
+                    <div style="font-size:24px;color:#10b981;font-weight:900;margin-top:4px;">${montoPrincipal}</div>
+                    <div style="font-size:12px;color:#94a3b8;margin-top:2px;">${montoSecundario}</div>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:14px 18px;">
+                    <table width="100%" cellpadding="0" cellspacing="0" style="font-size:12.5px;color:#cbd5e1;line-height:1.8;">
+                      <tr>
+                        <td style="color:#64748b;width:155px;">Referencia:</td>
+                        <td align="right" style="color:#ffffff;font-family:monospace;font-weight:700;">${refEsc}</td>
+                      </tr>
+                      <tr>
+                        <td style="color:#64748b;">Método / Canal:</td>
+                        <td align="right" style="color:#f8fafc;font-weight:600;">${metodoEsc}</td>
+                      </tr>
+                      <tr>
+                        <td style="color:#64748b;">Fecha de Pago:</td>
+                        <td align="right" style="color:#f8fafc;font-weight:600;">${fechaPagoEsc}</td>
+                      </tr>
+                      ${registroFmt ? `
+                      <tr>
+                        <td style="color:#64748b;">Registro en Sistema:</td>
+                        <td align="right" style="color:#94a3b8;">${registroFmt}</td>
+                      </tr>` : ''}
+                      <tr>
+                        <td style="color:#64748b;">Estado del Concepto:</td>
+                        <td align="right"><span style="color:#34d399;font-weight:800;">PAGADO / SOLVENTE</span></td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              ${notaEsc ? `
+              <div style="background:rgba(249,115,22,0.08);border-left:3px solid #f97316;border-radius:8px;padding:12px 14px;margin-bottom:20px;">
+                <div style="font-size:10.5px;font-weight:800;color:#f97316;text-transform:uppercase;margin-bottom:4px;">Nota de la Administración</div>
+                <div style="font-size:12.5px;color:#e2e8f0;line-height:1.5;">${notaEsc}</div>
+              </div>` : ''}
+
+              ${datos.incluyePdfAdjunto ? `
+              <div style="background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);border-radius:10px;padding:12px 14px;margin-bottom:20px;font-size:12px;color:#cbd5e1;line-height:1.5;">
+                📎 <strong style="color:#38bdf8;">Comprobante PDF Adjunto:</strong> Hemos adjuntado a este correo su recibo de pago en formato PDF como respaldo oficial de esta operación.
+              </div>` : ''}
+
+              <div style="text-align:center;margin:22px 0 8px;">
+                <a href="${linkPortal}" target="_blank" style="display:inline-block;background:linear-gradient(135deg,#10b981 0%,#059669 100%);color:#ffffff;text-decoration:none;padding:13px 28px;border-radius:12px;font-size:13.5px;font-weight:800;">
+                  ${datos.reciboId ? '📥 Ver / Descargar Recibo →' : '🌐 Ver Mi Estado de Cuenta →'}
+                </a>
+              </div>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="background-color:#090d14;padding:16px 24px;text-align:center;border-top:1px solid #1e293b;font-size:11px;color:#64748b;">
+              © ${new Date().getFullYear()} ${edificioEsc} · Comprobante emitido por la Administración
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`
+
+  return { subject, html }
+}
+
+/**
+ * Envía por correo electrónico el comprobante específico de un ítem liquidado manualmente.
+ */
+export async function despacharEmailComprobantePagoItem(params: {
+  datos: DatosEmailComprobanteItem
+  pdfBase64?: string
+  pdfFilename?: string
+}): Promise<{ ok: boolean; error?: string }> {
+  const { datos, pdfBase64, pdfFilename } = params
+  const { subject, html } = generarHtmlComprobantePagoItem({
+    ...datos,
+    incluyePdfAdjunto: Boolean(pdfBase64),
+  })
+
+  const attachments: EmailAttachment[] = []
+  if (pdfBase64) {
+    const cleanApto = (datos.apartamentoNumero || 'Apto').replace(/[^a-zA-Z0-9_-]/g, '_')
+    const cleanConcepto = (datos.conceptoLabel || 'Comprobante')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 32)
+    attachments.push({
+      filename: pdfFilename || `Comprobante_${cleanConcepto}_Apto_${cleanApto}.pdf`,
+      content: pdfBase64,
+    })
+  }
+
+  return enviarEmail({
+    to: datos.destinatarioEmail.trim(),
+    subject,
+    html,
+    attachments: attachments.length > 0 ? attachments : undefined,
+  })
+}
+
 
 

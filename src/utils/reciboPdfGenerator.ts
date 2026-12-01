@@ -511,3 +511,226 @@ export async function generarPDFRecibo(
 
   return doc
 }
+
+export interface ComprobantePagoItemPdfData {
+  edificio: {
+    nombre: string
+    rif?: string | null
+    direccion?: string | null
+    emailContacto?: string | null
+    cuentaBancaria?: string | null
+  }
+  apartamento: {
+    numero: string
+    alicuota: number
+    propietarioNombre: string
+  }
+  tipoConcepto: 'recibo_mes' | 'cuota_especial' | 'deuda_anterior'
+  conceptoLabel: string
+  conceptoDescripcion?: string | null
+  montoUsd: number
+  montoBs: number
+  monedaOriginal: 'USD' | 'BS'
+  tasaBcv: number
+  fechaPago: string
+  fechaHoraRegistroIso?: string | null
+  metodoPago: string
+  referencia: string
+  autorNombre: string
+  notaAdmin?: string | null
+}
+
+/**
+ * Genera un comprobante oficial en PDF para un pago individual manual
+ * (recibo mensual sin desglose, cuota extraordinaria o deuda anterior).
+ */
+export async function generarPDFComprobantePagoItem(
+  datos: ComprobantePagoItemPdfData
+): Promise<JsPDFInstance> {
+  const { jsPDF, autoTable } = await loadPdfLibs()
+  const doc = new jsPDF({ format: 'a4', unit: 'mm' })
+  const cDark: [number, number, number] = [15, 23, 42]
+  const cAccent: [number, number, number] = [249, 115, 22]
+
+  const tituloPorTipo =
+    datos.tipoConcepto === 'cuota_especial'
+      ? 'COMPROBANTE DE PAGO — CUOTA EXTRAORDINARIA'
+      : datos.tipoConcepto === 'deuda_anterior'
+        ? 'COMPROBANTE DE PAGO — DEUDA ANTERIOR'
+        : 'COMPROBANTE DE PAGO — RECIBO MENSUAL'
+
+  const categoriaLabel =
+    datos.tipoConcepto === 'cuota_especial'
+      ? 'Cuota Especial / Extraordinaria'
+      : datos.tipoConcepto === 'deuda_anterior'
+        ? 'Deuda Anterior / Histórica'
+        : 'Recibo Mensual Ordinario'
+
+  // Header
+  doc.setFillColor(...cDark)
+  doc.rect(0, 0, 210, 36, 'F')
+  doc.setFillColor(...cAccent)
+  doc.rect(0, 36, 210, 2, 'F')
+  doc.rect(12, 10, 3, 16, 'F')
+
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(8)
+  doc.setTextColor(...cAccent)
+  doc.text((datos.edificio.nombre || 'JUNTA DE CONDOMINIO').toUpperCase(), 18, 14)
+
+  doc.setFontSize(11.5)
+  doc.setTextColor(255, 255, 255)
+  doc.text(tituloPorTipo, 18, 21)
+
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(7.5)
+  doc.setTextColor(203, 213, 225)
+  doc.text(
+    `DIRECCIÓN: ${(datos.edificio.direccion || datos.edificio.nombre || 'ADMINISTRACIÓN').toUpperCase()}`,
+    18,
+    27
+  )
+
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(8.5)
+  doc.setTextColor(...cAccent)
+  doc.text(`RIF: ${datos.edificio.rif || 'J-00000000-0'}`, 198, 14, { align: 'right' })
+
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(7.5)
+  doc.setTextColor(226, 232, 240)
+  doc.text(`CORREO: ${datos.edificio.emailContacto || 'administracion@domus.ve'}`, 198, 20, { align: 'right' })
+
+  // Sello verde PAGADO Y SOLVENTE
+  doc.setFillColor(22, 163, 74)
+  doc.roundedRect(160, 23, 38, 6.2, 1.8, 1.8, 'F')
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(7)
+  doc.setTextColor(255, 255, 255)
+  doc.text('PAGADO Y SOLVENTE', 179, 27.2, { align: 'center' })
+
+  const esPH = datos.apartamento.numero.toUpperCase().includes('PH')
+
+  // Cuadro del inmueble
+  autoTable(doc, {
+    startY: 43,
+    margin: { left: 12, right: 12 },
+    tableWidth: 186,
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 2.6, textColor: [30, 41, 59], lineColor: [203, 213, 225], lineWidth: 0.3 },
+    head: [['APARTAMENTO', 'PROPIETARIO / RESPONSABLE', 'ALÍCUOTA', 'CATEGORÍA', 'ESTADO']],
+    headStyles: { fillColor: [241, 245, 249], textColor: [71, 85, 105], fontStyle: 'bold', fontSize: 7.5, halign: 'center' },
+    body: [[
+      `Apto. ${datos.apartamento.numero}${esPH ? ' (PH)' : ''}`,
+      datos.apartamento.propietarioNombre || 'Residente',
+      formatAlicuotaPct(datos.apartamento.alicuota),
+      categoriaLabel,
+      'PAGADO',
+    ]],
+    bodyStyles: { fontStyle: 'bold', fontSize: 8.5, halign: 'center' },
+    columnStyles: {
+      0: { cellWidth: 28, textColor: cAccent },
+      1: { cellWidth: 56, halign: 'left' },
+      2: { cellWidth: 24 },
+      3: { cellWidth: 52 },
+      4: { cellWidth: 26, textColor: [22, 101, 52] },
+    },
+  })
+
+  // Detalle del concepto liquidado
+  const detalleConcepto = datos.conceptoDescripcion
+    ? `${datos.conceptoLabel}\n${datos.conceptoDescripcion}`
+    : datos.conceptoLabel
+
+  autoTable(doc, {
+    startY: (doc as any).lastAutoTable.finalY + 5,
+    margin: { left: 12, right: 12 },
+    tableWidth: 186,
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 3, textColor: [30, 41, 59], lineColor: [203, 213, 225], lineWidth: 0.3 },
+    head: [['CONCEPTO LIQUIDADO', 'MONEDA BASE', 'TASA BCV', 'MONTO USD', 'MONTO BS']],
+    headStyles: { fillColor: cDark, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 8, halign: 'center' },
+    body: [[
+      detalleConcepto,
+      datos.monedaOriginal === 'USD' ? 'Dólares (USD)' : 'Bolívares (Bs)',
+      `${fmtBs(datos.tasaBcv)} Bs/$`,
+      `$ ${fmtUsd(datos.montoUsd)}`,
+      `Bs. ${fmtBs(datos.montoBs)}`,
+    ]],
+    columnStyles: {
+      0: { cellWidth: 74, fontStyle: 'bold' },
+      1: { cellWidth: 30, halign: 'center' },
+      2: { cellWidth: 26, halign: 'right' },
+      3: { cellWidth: 26, halign: 'right', fontStyle: 'bold', textColor: [22, 101, 52] },
+      4: { cellWidth: 30, halign: 'right', fontStyle: 'bold' },
+    },
+  })
+
+  // Banner verde de validación
+  let currentY = (doc as any).lastAutoTable.finalY + 6
+  doc.setFillColor(220, 252, 231)
+  doc.setDrawColor(34, 197, 94)
+  doc.setLineWidth(0.4)
+  doc.rect(12, currentY, 186, 8, 'FD')
+  doc.setTextColor(22, 101, 52)
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(7.8)
+  doc.text(
+    'PAGO MANUAL VALIDADO POR LA ADMINISTRACIÓN — CONSTANCIA OFICIAL DE CANCELACIÓN',
+    105,
+    currentY + 5.2,
+    { align: 'center' }
+  )
+
+  currentY += 13
+
+  const fechaRegistroFmt = datos.fechaHoraRegistroIso
+    ? new Date(datos.fechaHoraRegistroIso).toLocaleString('es-VE')
+    : new Date().toLocaleString('es-VE')
+
+  // Talón de control y verificación
+  doc.setFillColor(255, 255, 255)
+  doc.setDrawColor(148, 163, 184)
+  doc.setLineWidth(0.3)
+  doc.rect(12, currentY, 186, 34, 'S')
+
+  doc.setFillColor(241, 245, 249)
+  doc.rect(12, currentY, 186, 5.5, 'F')
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(7.2)
+  doc.setTextColor(51, 65, 85)
+  doc.text('TALÓN DE VERIFICACIÓN Y REGISTRO ADMINISTRATIVO', 105, currentY + 3.9, { align: 'center' })
+
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(7.5)
+  doc.setTextColor(30, 41, 59)
+
+  let sy = currentY + 10.5
+  doc.text(`REFERENCIA: ${datos.referencia}`, 16, sy)
+  doc.text(`FECHA DE PAGO: ${datos.fechaPago}`, 110, sy)
+
+  sy += 5.5
+  doc.text(`MÉTODO / CANAL: ${datos.metodoPago}`, 16, sy)
+  doc.text(`REGISTRO: ${fechaRegistroFmt}`, 110, sy)
+
+  sy += 5.5
+  doc.text(`REGISTRADO POR: ${datos.autorNombre}`, 16, sy)
+  doc.text(`CTA. RECEPTORA: ${datos.edificio.cuentaBancaria || 'Cuenta oficial del condominio'}`, 110, sy)
+
+  if (datos.notaAdmin) {
+    sy += 5.5
+    const notaCorta = doc.splitTextToSize(`OBSERVACIÓN: ${datos.notaAdmin}`, 176)[0] || ''
+    doc.text(notaCorta, 16, sy)
+  }
+
+  doc.setFontSize(6.5)
+  doc.setTextColor(148, 163, 184)
+  doc.text(
+    `Generado el ${new Date().toLocaleDateString('es-VE')} · Sistema de Gestión de Condominios · ${datos.edificio.nombre || 'Domus'}`,
+    105,
+    288,
+    { align: 'center' }
+  )
+
+  return doc
+}

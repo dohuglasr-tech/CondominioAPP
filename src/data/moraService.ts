@@ -352,6 +352,26 @@ function saveLocalMoraCache(list: DeudaMoraItem[]) {
 }
 
 /**
+ * Resuelve el monto pendiente de Deuda Pasada 2025 preservando el 0 explícito
+ * cuando ya fue marcada como pagada en JSON (`conceptos_detalle`), evitando
+ * que `moraRow.monto_bs` (perteneciente a otro concepto en Bs como Arreglo) la resucite.
+ */
+export function resolverDeudaBase2025DesdeMora(
+  conceptosHist: Record<string, any>,
+  moraRow: { estado?: string | null; monto_bs?: number | null } | null | undefined
+): number {
+  if (!moraRow || moraRow.estado === 'solventado') return 0
+  if (Object.prototype.hasOwnProperty.call(conceptosHist, 'deuda_2025')) {
+    return Number(conceptosHist.deuda_2025 || 0)
+  }
+  const tieneOtrasClaves =
+    Object.prototype.hasOwnProperty.call(conceptosHist, 'cable_viajero') ||
+    Object.prototype.hasOwnProperty.call(conceptosHist, 'guaya') ||
+    Object.prototype.hasOwnProperty.call(conceptosHist, 'arreglo')
+  return !tieneOtrasClaves && moraRow.monto_bs ? Number(moraRow.monto_bs) : 0
+}
+
+/**
  * Obtiene la información de mora/recibo de un apartamento específico de forma ultra-rápida (sin escaneo global).
  * Ideal para el Dashboard del residente.
  */
@@ -549,7 +569,12 @@ export async function obtenerDeudaMoraApartamento(
         }
 
         const esMoraSolventada = moraRow?.estado === 'solventado'
-        const deudaBase2025 = esMoraSolventada ? 0 : Number(conceptosHist.deuda_2025 || (moraRow?.monto_bs && !conceptosHist.deuda_2025 ? moraRow.monto_bs : 0))
+        const tieneClavesHist =
+          Object.prototype.hasOwnProperty.call(conceptosHist, 'deuda_2025') ||
+          Object.prototype.hasOwnProperty.call(conceptosHist, 'cable_viajero') ||
+          Object.prototype.hasOwnProperty.call(conceptosHist, 'guaya') ||
+          Object.prototype.hasOwnProperty.call(conceptosHist, 'arreglo')
+        const deudaBase2025 = resolverDeudaBase2025DesdeMora(conceptosHist, moraRow)
         const cableViajero  = esMoraSolventada ? 0 : Number(conceptosHist.cable_viajero || 0)
         const guaya         = esMoraSolventada ? 0 : Number(conceptosHist.guaya || 0)
         const arreglo       = esMoraSolventada ? 0 : Number(conceptosHist.arreglo || 0)
@@ -567,8 +592,11 @@ export async function obtenerDeudaMoraApartamento(
         if (mGuaya === 'BS') sumBs += guaya; else sumUsd += guaya
         if (mArreglo === 'BS') sumBs += arreglo; else sumUsd += arreglo
 
-        if (!esMoraSolventada && moraRow?.monto_usd && (sumUsd - cuotasEspUsd) === 0 && !conceptosHist.deuda_2025 && !conceptosHist.cable_viajero && !conceptosHist.guaya && !conceptosHist.arreglo) {
-          sumUsd += Number(moraRow.monto_usd)
+        const legacyDeudaUsd = !esMoraSolventada && !tieneClavesHist && Number(moraRow?.monto_usd || 0) > 0.01
+          ? Number(moraRow!.monto_usd)
+          : 0
+        if (legacyDeudaUsd > 0.01) {
+          sumUsd += legacyDeudaUsd
         }
 
         const manualBs = (esMoraSolventada ? 0 : (sumBs - cuotasEspBs)) + cuotasEspBs
@@ -585,6 +613,19 @@ export async function obtenerDeudaMoraApartamento(
             categoria: 'deuda_2025',
             monto: Number(deudaBase2025.toFixed(2)),
             moneda: mDeuda,
+            estado: 'pendiente',
+            icono: '📌'
+          })
+        } else if (legacyDeudaUsd > 0.01) {
+          const descLegacy = moraRow?.conceptos_detalle && !String(moraRow.conceptos_detalle).startsWith('{')
+            ? String(moraRow.conceptos_detalle).slice(0, 80)
+            : 'Deuda Anterior'
+          itemsList.push({
+            id: 'deuda_anterior_usd',
+            label: descLegacy,
+            categoria: 'deuda_2025',
+            monto: Number(legacyDeudaUsd.toFixed(2)),
+            moneda: 'USD',
             estado: 'pendiente',
             icono: '📌'
           })
@@ -817,7 +858,12 @@ function construirListaDeudoresDesdeDatos(params: {
     }
 
     const esMoraSolventada = moraRow?.estado === 'solventado'
-    const deudaBase2025 = esMoraSolventada ? 0 : Number(conceptosHist.deuda_2025 || (moraRow?.monto_bs && !conceptosHist.deuda_2025 ? moraRow.monto_bs : 0))
+    const tieneClavesHist =
+      Object.prototype.hasOwnProperty.call(conceptosHist, 'deuda_2025') ||
+      Object.prototype.hasOwnProperty.call(conceptosHist, 'cable_viajero') ||
+      Object.prototype.hasOwnProperty.call(conceptosHist, 'guaya') ||
+      Object.prototype.hasOwnProperty.call(conceptosHist, 'arreglo')
+    const deudaBase2025 = resolverDeudaBase2025DesdeMora(conceptosHist, moraRow)
     const cableViajero  = esMoraSolventada ? 0 : Number(conceptosHist.cable_viajero || 0)
     const guaya         = esMoraSolventada ? 0 : Number(conceptosHist.guaya || 0)
     const arreglo       = esMoraSolventada ? 0 : Number(conceptosHist.arreglo || 0)
@@ -835,6 +881,13 @@ function construirListaDeudoresDesdeDatos(params: {
     if (mGuaya === 'BS') sumBs += guaya; else sumUsd += guaya
     if (mArreglo === 'BS') sumBs += arreglo; else sumUsd += arreglo
 
+    const legacyDeudaUsd = !esMoraSolventada && !tieneClavesHist && Number(moraRow?.monto_usd || 0) > 0.01
+      ? Number(moraRow!.monto_usd)
+      : 0
+    if (legacyDeudaUsd > 0.01) {
+      sumUsd += legacyDeudaUsd
+    }
+
     const recibosBsList: DesgloseReciboItem[] = []
     const recibosUsdList: DesgloseReciboItem[] = []
     const itemsList: DesgloseConceptoItem[] = []
@@ -846,6 +899,19 @@ function construirListaDeudoresDesdeDatos(params: {
         categoria: 'deuda_2025',
         monto: Number(deudaBase2025.toFixed(2)),
         moneda: mDeuda,
+        estado: 'pendiente',
+        icono: '📌'
+      })
+    } else if (legacyDeudaUsd > 0.01) {
+      const descLegacy = moraRow?.conceptos_detalle && !String(moraRow.conceptos_detalle).startsWith('{')
+        ? String(moraRow.conceptos_detalle).slice(0, 80)
+        : 'Deuda Anterior'
+      itemsList.push({
+        id: 'deuda_anterior_usd',
+        label: descLegacy,
+        categoria: 'deuda_2025',
+        monto: Number(legacyDeudaUsd.toFixed(2)),
+        moneda: 'USD',
         estado: 'pendiente',
         icono: '📌'
       })
