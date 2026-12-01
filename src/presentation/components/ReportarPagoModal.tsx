@@ -45,9 +45,13 @@ interface Props {
   onClose: () => void
   onSuccess: () => void
   config?: ConfigEdificio | null
-  initialTipo?: 'todos' | 'gas' | 'condominio'
+  initialTipo?: 'todos' | 'gas' | 'condominio' | 'cuota_extraordinaria'
   initialCuotaAdelanto?: { cuotaId: string; modo: 'total' | 'abono' } | null
 }
+
+const esItemCuotaExtra = (it: Pick<DesgloseConceptoItem, 'categoria'>) => it.categoria === 'cuota_especial'
+const esItemCondominioOrdinario = (it: Pick<DesgloseConceptoItem, 'categoria'>) =>
+  it.categoria !== 'gas' && it.categoria !== 'cuota_especial'
 
 function createRipple(e: React.MouseEvent<HTMLButtonElement>) {
   const btn = e.currentTarget
@@ -303,10 +307,19 @@ export function ReportarPagoModal({
 
         const itemsCondominio = items
           .filter(it => it.estado === 'pendiente' && it.monto > 0)
-          .map(it => ({
-            ...it,
-            selected: matchedAdelanto ? false : (initialTipo === 'gas' ? false : true)
-          }))
+          .map(it => {
+            let selected = true
+            if (matchedAdelanto) {
+              selected = false
+            } else if (initialTipo === 'gas') {
+              selected = false
+            } else if (initialTipo === 'condominio') {
+              selected = esItemCondominioOrdinario(it)
+            } else if (initialTipo === 'cuota_extraordinaria') {
+              selected = esItemCuotaExtra(it)
+            }
+            return { ...it, selected }
+          })
 
         // Si vino initialTipo === 'gas', preseleccionar pestaña de cuenta bancaria gas
         if (initialTipo === 'gas' && itemsGas.length > 0 && !matchedAdelanto) {
@@ -434,7 +447,8 @@ export function ReportarPagoModal({
     setCuotasFuturas(prev => prev.map(d => ({ ...d, selected: false })))
   }
   const seleccionarSoloGas = () => setDeudas(prev => prev.map(d => ({ ...d, selected: d.categoria === 'gas' })))
-  const seleccionarSoloCondominio = () => setDeudas(prev => prev.map(d => ({ ...d, selected: d.categoria !== 'gas' })))
+  const seleccionarSoloCondominio = () => setDeudas(prev => prev.map(d => ({ ...d, selected: esItemCondominioOrdinario(d) })))
+  const seleccionarSoloCuotaExtra = () => setDeudas(prev => prev.map(d => ({ ...d, selected: esItemCuotaExtra(d) })))
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] ?? null
@@ -483,54 +497,82 @@ export function ReportarPagoModal({
       ? 'efectivo_usd'
       : (metodo || 'transferencia_bs')
 
-    // Separar ítems de Gas vs Cuotas Especiales vs Condominio Ordinario
+    // Separar estrictamente en 3 categorías: Gas, Condominio Ordinario y Cuota Extraordinaria
     const itemsGasSel = deudasSeleccionadas.filter(d => d.categoria === 'gas')
-    const itemsCondSel = deudasSeleccionadas.filter(d => d.categoria !== 'gas')
-    const itemsCuotasEspSel = itemsCondSel.filter(d => d.categoria === 'cuota_especial')
+    const itemsCondOrdSel = deudasSeleccionadas.filter(esItemCondominioOrdinario)
+    const itemsCuotasEspSel = deudasSeleccionadas.filter(esItemCuotaExtra)
 
-    // Calcular montos exactos por servicio
-    const gasSelectedBs = itemsGasSel.reduce(
-      (s, it) => s + (it.moneda === 'BS' ? it.monto : Number((it.monto * tasaBcv).toFixed(2))),
-      0
-    )
-    const gasSelectedUsd = itemsGasSel.reduce(
-      (s, it) => s + (it.moneda === 'USD' ? it.monto : (tasaBcv > 0 ? Number((it.monto / tasaBcv).toFixed(2)) : 0)),
-      0
-    )
+    const sumBs = (list: DeudaSeleccionable[]) =>
+      list.reduce((s, it) => s + (it.moneda === 'BS' ? it.monto : Number((it.monto * tasaBcv).toFixed(2))), 0)
+    const sumUsd = (list: DeudaSeleccionable[]) =>
+      list.reduce((s, it) => s + (it.moneda === 'USD' ? it.monto : (tasaBcv > 0 ? Number((it.monto / tasaBcv).toFixed(2)) : 0)), 0)
+
+    const gasSelectedBs = Number(sumBs(itemsGasSel).toFixed(2))
+    const gasSelectedUsd = Number(sumUsd(itemsGasSel).toFixed(2))
+    const extraSelectedBs = Number(sumBs(itemsCuotasEspSel).toFixed(2))
+    const extraSelectedUsd = Number(sumUsd(itemsCuotasEspSel).toFixed(2))
 
     let gasMontoBs = 0
     let gasMontoUsd = 0
+    let cuotaExtraMontoBs = 0
+    let cuotaExtraMontoUsd = 0
     let condominioMontoBs = 0
     let condominioMontoUsd = 0
 
-    if (itemsGasSel.length > 0 && itemsCondSel.length === 0) {
-      // Solo Gas (acepta monto completo o abono parcial)
+    const hasGas = itemsGasSel.length > 0
+    const hasCond = itemsCondOrdSel.length > 0
+    const hasExtra = itemsCuotasEspSel.length > 0
+    const bucketsCount = [hasGas, hasCond, hasExtra].filter(Boolean).length
+
+    if (bucketsCount === 1 && hasGas) {
       gasMontoBs = Number(montoFinalBs.toFixed(2))
       gasMontoUsd = Number(montoFinalUsd.toFixed(2))
-    } else if (itemsGasSel.length > 0 && itemsCondSel.length > 0) {
-      // Pago Mixto (Gas + Condominio)
-      if (usarOtroMonto) {
-        gasMontoBs = Number(Math.min(montoFinalBs, gasSelectedBs).toFixed(2))
-        gasMontoUsd = Number(Math.min(montoFinalUsd, gasSelectedUsd).toFixed(2))
-        condominioMontoBs = Number(Math.max(0, montoFinalBs - gasMontoBs).toFixed(2))
-        condominioMontoUsd = Number(Math.max(0, montoFinalUsd - gasMontoUsd).toFixed(2))
-      } else {
-        gasMontoBs = Number(gasSelectedBs.toFixed(2))
-        gasMontoUsd = Number(gasSelectedUsd.toFixed(2))
-        condominioMontoBs = Number(Math.max(0, montoFinalBs - gasMontoBs).toFixed(2))
-        condominioMontoUsd = Number(Math.max(0, montoFinalUsd - gasMontoUsd).toFixed(2))
+    } else if (bucketsCount === 1 && hasExtra) {
+      cuotaExtraMontoBs = Number(montoFinalBs.toFixed(2))
+      cuotaExtraMontoUsd = Number(montoFinalUsd.toFixed(2))
+    } else if (bucketsCount === 1 && hasCond) {
+      condominioMontoBs = Number(montoFinalBs.toFixed(2))
+      condominioMontoUsd = Number(Math.max(0, montoFinalUsd).toFixed(2))
+    } else if (bucketsCount > 1) {
+      let remBs = Number(montoFinalBs.toFixed(2))
+      let remUsd = Number(montoFinalUsd.toFixed(2))
+
+      if (hasGas) {
+        gasMontoBs = Number(Math.min(remBs, gasSelectedBs).toFixed(2))
+        gasMontoUsd = Number(Math.min(remUsd, gasSelectedUsd).toFixed(2))
+        remBs = Math.max(0, Number((remBs - gasMontoBs).toFixed(2)))
+        remUsd = Math.max(0, Number((remUsd - gasMontoUsd).toFixed(2)))
+      }
+
+      if (hasExtra) {
+        if (!hasCond) {
+          cuotaExtraMontoBs = remBs
+          cuotaExtraMontoUsd = remUsd
+        } else {
+          cuotaExtraMontoBs = Number(Math.min(remBs, extraSelectedBs).toFixed(2))
+          cuotaExtraMontoUsd = Number(Math.min(remUsd, extraSelectedUsd).toFixed(2))
+          remBs = Math.max(0, Number((remBs - cuotaExtraMontoBs).toFixed(2)))
+          remUsd = Math.max(0, Number((remUsd - cuotaExtraMontoUsd).toFixed(2)))
+        }
+      }
+
+      if (hasCond) {
+        condominioMontoBs = remBs
+        condominioMontoUsd = remUsd
       }
     } else {
-      // Solo Condominio / Cuotas Especiales / Pago general
+      // Pago general adelantado sin conceptos seleccionados
       condominioMontoBs = Number(montoFinalBs.toFixed(2))
       condominioMontoUsd = Number(Math.max(0, montoFinalUsd).toFixed(2))
     }
 
     const tipoServicio: PagoDomusMeta['tipoServicio'] =
-      itemsGasSel.length > 0 && itemsCondSel.length > 0
+      bucketsCount > 1
         ? 'mixto'
-        : itemsGasSel.length > 0
+        : hasGas
         ? 'gas'
+        : hasExtra
+        ? 'cuota_extraordinaria'
         : 'condominio'
 
     const gasItemsMeta: PagoGasItemMeta[] = itemsGasSel.map(it => {
@@ -587,14 +629,16 @@ export function ReportarPagoModal({
     const esAdelantoCuotaFutura = soloFuturasSeleccionadas || cuotasEspMeta.some(c => c.esAdelantado)
     const esAbonoParcialAdelanto = Boolean(cuotasEspMeta.some(c => c.esAdelantado && c.esAbonoParcial))
     const soloCuotasEspeciales =
-      itemsGasSel.length === 0 &&
-      itemsCondSel.length > 0 &&
-      itemsCondSel.every(it => it.categoria === 'cuota_especial' && !['deuda_2025', 'cable_viajero', 'guaya', 'arreglo'].includes(it.id))
+      !hasGas &&
+      !hasCond &&
+      hasExtra &&
+      itemsCuotasEspSel.every(it => !['cable_viajero', 'guaya', 'arreglo'].includes(it.id))
 
     const metaDomus: PagoDomusMeta = {
       tipoServicio,
       ...(gasItemsMeta.length > 0 ? { gasItems: gasItemsMeta, gasMontoBs, gasMontoUsd } : {}),
       ...(cuotasEspMeta.length > 0 ? { cuotasEspeciales: cuotasEspMeta } : {}),
+      ...(cuotaExtraMontoBs > 0 || cuotaExtraMontoUsd > 0 ? { cuotaExtraMontoBs, cuotaExtraMontoUsd } : {}),
       ...(esAdelantoCuotaFutura ? { esAdelantoCuotaFutura: true } : {}),
       ...(esAbonoParcialAdelanto ? { esAbonoParcialAdelanto: true } : {}),
       ...(soloCuotasEspeciales ? { soloCuotasEspeciales: true } : {}),
@@ -602,11 +646,20 @@ export function ReportarPagoModal({
       condominioMontoUsd
     }
 
+    const servicioEtiqueta =
+      tipoServicio === 'cuota_extraordinaria'
+        ? 'CUOTA EXTRAORDINARIA'
+        : tipoServicio === 'gas'
+          ? 'GAS COMUNAL'
+          : tipoServicio === 'mixto'
+            ? 'MIXTO'
+            : 'CONDOMINIO ORDINARIO'
+
     const etiquetaConceptos = soloFuturasSeleccionadas
       ? `${esAbonoParcialAdelanto ? 'Abono Adelantado' : 'Pago Adelantado'} — Cuota Extraordinaria: ${conceptosLabels}`
       : (conceptosLabels || 'Pago general')
 
-    const notasVisibles = `Método: ${(metodo || 'otro').toUpperCase()} · Banco: ${bancoEfectivo} · Conceptos: ${etiquetaConceptos} · Monto USD: $${montoFinalUsd.toFixed(2)} · Monto Bs: ${montoFinalBs.toLocaleString('es-VE')}`
+    const notasVisibles = `Servicio: ${servicioEtiqueta} · Método: ${(metodo || 'otro').toUpperCase()} · Banco: ${bancoEfectivo} · Conceptos: ${etiquetaConceptos} · Monto USD: $${montoFinalUsd.toFixed(2)} · Monto Bs: ${montoFinalBs.toLocaleString('es-VE')}`
     const notasCodificadas = encodePagoMeta(notasVisibles, metaDomus)
 
     // 1. Insertar primero el reporte en `pagos_reportados` (pendiente de revisión administrativa)
@@ -922,63 +975,17 @@ export function ReportarPagoModal({
           </div>
         ) : (
           <>
-            {/* Filtros rápidos: Todo / Solo Gas / Solo Condominio */}
-            <div style={{ display: 'flex', gap: '6px', marginBottom: '12px' }}>
-              <button
-                type="button"
-                onClick={seleccionarTodas}
-                style={{
-                  flex: 1, padding: '6px 10px', borderRadius: '8px', border: '1px solid #333',
-                  background: todasSel ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.03)',
-                  color: todasSel ? '#fff' : '#888', fontSize: '11px', fontWeight: 700, cursor: 'pointer'
-                }}
-              >
-                Todo
-              </button>
-              {deudas.some(d => d.categoria === 'gas') && (
-                <button
-                  type="button"
-                  onClick={seleccionarSoloGas}
-                  style={{
-                    flex: 1, padding: '6px 10px', borderRadius: '8px',
-                    border: '1px solid rgba(249,115,22,0.35)',
-                    background: deudas.filter(d => d.selected).every(d => d.categoria === 'gas') && deudas.some(d => d.selected)
-                      ? 'rgba(249,115,22,0.2)'
-                      : 'rgba(249,115,22,0.06)',
-                    color: 'var(--color-accent, #f97316)', fontSize: '11px', fontWeight: 800, cursor: 'pointer'
-                  }}
-                >
-                  Solo Gas ⛽
-                </button>
-              )}
-              {deudas.some(d => d.categoria !== 'gas') && (
-                <button
-                  type="button"
-                  onClick={seleccionarSoloCondominio}
-                  style={{
-                    flex: 1, padding: '6px 10px', borderRadius: '8px',
-                    border: '1px solid rgba(59,130,246,0.35)',
-                    background: deudas.filter(d => d.selected).every(d => d.categoria !== 'gas') && deudas.some(d => d.selected)
-                      ? 'rgba(59,130,246,0.2)'
-                      : 'rgba(59,130,246,0.06)',
-                    color: '#60a5fa', fontSize: '11px', fontWeight: 800, cursor: 'pointer'
-                  }}
-                >
-                  Solo Condominio 🏢
-                </button>
-              )}
-            </div>
+            {/* Filtros rápidos: Todo / Solo Gas / Solo Condominio / Solo Cuota Extra */}
+            {(() => {
+              const gasList = deudas.filter(d => d.categoria === 'gas')
+              const condList = deudas.filter(esItemCondominioOrdinario)
+              const extraList = deudas.filter(esItemCuotaExtra)
+              const selectedList = deudas.filter(d => d.selected)
+              const soloGasSel = selectedList.length > 0 && selectedList.every(d => d.categoria === 'gas')
+              const soloCondSel = selectedList.length > 0 && selectedList.every(esItemCondominioOrdinario)
+              const soloExtraSel = selectedList.length > 0 && selectedList.every(esItemCuotaExtra)
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-              <span style={{ color: '#888', fontSize: '12px' }}>{deudasSeleccionadas.length} de {deudas.length + cuotasFuturas.length} seleccionados</span>
-              <button type="button" onClick={todasSel ? deseleccionarTodas : seleccionarTodas}
-                style={{ background: 'none', border: 'none', color: 'var(--color-accent, #f97316)', fontSize: '12px', fontWeight: 600, cursor: 'pointer', padding: '0' }}>
-                {todasSel ? 'Deseleccionar todo' : 'Seleccionar todo'}
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px', maxHeight: '250px', overflowY: 'auto', paddingRight: '4px' }}>
-              {deudas.map(deuda => (
+              const renderDeudaItemRow = (deuda: DeudaSeleccionable) => (
                 <label key={deuda.id} style={{
                   display: 'flex', alignItems: 'center', gap: '12px',
                   background: deuda.selected ? 'rgba(249,115,22,0.08)' : 'rgba(255,255,255,0.03)',
@@ -1001,9 +1008,10 @@ export function ReportarPagoModal({
                       ) : ['deuda_2025', 'cable_viajero', 'guaya', 'arreglo'].includes(deuda.id) ? (
                         <span style={{
                           fontSize: '9px', padding: '1px 5px', borderRadius: '4px',
-                          background: 'rgba(245,158,11,0.18)', color: '#fbbf24',
+                          background: deuda.categoria === 'cuota_especial' ? 'rgba(234,179,8,0.18)' : 'rgba(245,158,11,0.18)',
+                          color: deuda.categoria === 'cuota_especial' ? '#facc15' : '#fbbf24',
                           fontWeight: 800
-                        }}>DEUDA ANTERIOR</span>
+                        }}>{deuda.categoria === 'cuota_especial' ? 'CUOTA EXTRAORDINARIA' : 'DEUDA ANTERIOR'}</span>
                       ) : deuda.categoria === 'cuota_especial' ? (
                         <span style={{
                           fontSize: '9px', padding: '1px 5px', borderRadius: '4px',
@@ -1044,8 +1052,103 @@ export function ReportarPagoModal({
                     }}>{deuda.moneda === 'USD' ? 'USD $' : 'BS'}</span>
                   </div>
                 </label>
-              ))}
-            </div>
+              )
+
+              return (
+                <>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '12px' }}>
+                    <button
+                      type="button"
+                      onClick={seleccionarTodas}
+                      style={{
+                        flex: '1 1 70px', padding: '6px 10px', borderRadius: '8px', border: '1px solid #333',
+                        background: todasSel ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.03)',
+                        color: todasSel ? '#fff' : '#888', fontSize: '11px', fontWeight: 700, cursor: 'pointer'
+                      }}
+                    >
+                      Todo
+                    </button>
+                    {gasList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={seleccionarSoloGas}
+                        style={{
+                          flex: '1 1 95px', padding: '6px 10px', borderRadius: '8px',
+                          border: '1px solid rgba(249,115,22,0.35)',
+                          background: soloGasSel ? 'rgba(249,115,22,0.2)' : 'rgba(249,115,22,0.06)',
+                          color: 'var(--color-accent, #f97316)', fontSize: '11px', fontWeight: 800, cursor: 'pointer'
+                        }}
+                      >
+                        Solo Gas ⛽
+                      </button>
+                    )}
+                    {condList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={seleccionarSoloCondominio}
+                        style={{
+                          flex: '1 1 115px', padding: '6px 10px', borderRadius: '8px',
+                          border: '1px solid rgba(59,130,246,0.35)',
+                          background: soloCondSel ? 'rgba(59,130,246,0.2)' : 'rgba(59,130,246,0.06)',
+                          color: '#60a5fa', fontSize: '11px', fontWeight: 800, cursor: 'pointer'
+                        }}
+                      >
+                        Solo Condominio 🏢
+                      </button>
+                    )}
+                    {extraList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={seleccionarSoloCuotaExtra}
+                        style={{
+                          flex: '1 1 125px', padding: '6px 10px', borderRadius: '8px',
+                          border: '1px solid rgba(234,179,8,0.4)',
+                          background: soloExtraSel ? 'rgba(234,179,8,0.2)' : 'rgba(234,179,8,0.06)',
+                          color: '#facc15', fontSize: '11px', fontWeight: 800, cursor: 'pointer'
+                        }}
+                      >
+                        Solo Cuota Extra ✨
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <span style={{ color: '#888', fontSize: '12px' }}>{deudasSeleccionadas.length} de {deudas.length + cuotasFuturas.length} seleccionados</span>
+                    <button type="button" onClick={todasSel ? deseleccionarTodas : seleccionarTodas}
+                      style={{ background: 'none', border: 'none', color: 'var(--color-accent, #f97316)', fontSize: '12px', fontWeight: 600, cursor: 'pointer', padding: '0' }}>
+                      {todasSel ? 'Deseleccionar todo' : 'Seleccionar todo'}
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '16px', maxHeight: '260px', overflowY: 'auto', paddingRight: '4px' }}>
+                    {gasList.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ fontSize: '10.5px', fontWeight: 800, color: '#fb923c', textTransform: 'uppercase', letterSpacing: '0.6px' }}>
+                          ⛽ Gas Comunal ({gasList.length})
+                        </div>
+                        {gasList.map(renderDeudaItemRow)}
+                      </div>
+                    )}
+                    {condList.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ fontSize: '10.5px', fontWeight: 800, color: '#60a5fa', textTransform: 'uppercase', letterSpacing: '0.6px' }}>
+                          🏢 Condominio Ordinario ({condList.length})
+                        </div>
+                        {condList.map(renderDeudaItemRow)}
+                      </div>
+                    )}
+                    {extraList.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ fontSize: '10.5px', fontWeight: 800, color: '#facc15', textTransform: 'uppercase', letterSpacing: '0.6px' }}>
+                          ✨ Cuota Extraordinaria ({extraList.length})
+                        </div>
+                        {extraList.map(renderDeudaItemRow)}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )
+            })()}
 
             {cuotasFuturas.length > 0 && (
               <div style={{
@@ -1135,6 +1238,24 @@ export function ReportarPagoModal({
                   <span style={{ color: '#ccc', fontSize: '13px', display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <span>{d.icono}</span>
                     <span>{d.label}</span>
+                    <span style={{
+                      fontSize: '9px',
+                      fontWeight: 800,
+                      padding: '1px 5px',
+                      borderRadius: '4px',
+                      background: d.categoria === 'gas'
+                        ? 'rgba(249,115,22,0.18)'
+                        : esItemCuotaExtra(d)
+                          ? 'rgba(234,179,8,0.18)'
+                          : 'rgba(59,130,246,0.16)',
+                      color: d.categoria === 'gas'
+                        ? '#fb923c'
+                        : esItemCuotaExtra(d)
+                          ? '#facc15'
+                          : '#60a5fa',
+                    }}>
+                      {d.categoria === 'gas' ? 'GAS' : esItemCuotaExtra(d) ? 'CUOTA EXTRA' : 'CONDOMINIO'}
+                    </span>
                     {d.estadoVigencia === 'programada' && (
                       <span style={{ fontSize: '9.5px', fontWeight: 800, padding: '1px 6px', borderRadius: '4px', background: 'rgba(56,189,248,0.18)', color: '#38bdf8' }}>
                         {usarOtroMonto ? 'ABONO ADELANTADO' : 'PAGO ADELANTADO'} · DESDE {formatearFechaCortaEs(d.fechaEmision)}
@@ -1150,6 +1271,35 @@ export function ReportarPagoModal({
                 </span>
               </div>
             ))}
+
+            {(() => {
+              const gSel = deudasSeleccionadas.filter(d => d.categoria === 'gas')
+              const cSel = deudasSeleccionadas.filter(esItemCondominioOrdinario)
+              const eSel = deudasSeleccionadas.filter(esItemCuotaExtra)
+              const catsCount = [gSel.length > 0, cSel.length > 0, eSel.length > 0].filter(Boolean).length
+              if (catsCount <= 1) return null
+              const calcSubUsd = (l: DeudaSeleccionable[]) =>
+                l.reduce((s, it) => s + (it.moneda === 'USD' ? it.monto : (tasaBcv > 0 ? it.monto / tasaBcv : 0)), 0)
+              return (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', paddingTop: '8px', fontSize: '11px' }}>
+                  {gSel.length > 0 && (
+                    <span style={{ color: '#fb923c', fontWeight: 700 }}>
+                      ⛽ Gas: ${calcSubUsd(gSel).toFixed(2)}
+                    </span>
+                  )}
+                  {cSel.length > 0 && (
+                    <span style={{ color: '#60a5fa', fontWeight: 700 }}>
+                      🏢 Condominio: ${calcSubUsd(cSel).toFixed(2)}
+                    </span>
+                  )}
+                  {eSel.length > 0 && (
+                    <span style={{ color: '#facc15', fontWeight: 700 }}>
+                      ✨ Cuota Extra: ${calcSubUsd(eSel).toFixed(2)}
+                    </span>
+                  )}
+                </div>
+              )
+            })()}
 
             <div style={{ paddingTop: '10px', marginTop: '6px', borderTop: '1px solid #333' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
@@ -1451,13 +1601,17 @@ export function ReportarPagoModal({
           </div>
         )}
 
-        {/* Datos de cuenta para Condominio */}
+        {/* Datos de cuenta para Condominio / Cuota Extraordinaria */}
         {(
           !deudasSeleccionadas.some(d => d.categoria === 'gas') ||
           cuentaActivaTab === 'condominio'
         ) && metodo === 'transferencia' && (
           <div style={{ background: 'rgba(59,130,246,0.07)', border: '1px solid rgba(59,130,246,0.2)', borderRadius: '14px', padding: '14px', marginBottom: '16px' }}>
-            <p style={{ color: '#60a5fa', fontSize: '12px', fontWeight: 700, marginBottom: '12px', letterSpacing: '0.05em' }}>💳 DATOS BANCARIOS CONDOMINIO (BS)</p>
+            <p style={{ color: '#60a5fa', fontSize: '12px', fontWeight: 700, marginBottom: '12px', letterSpacing: '0.05em' }}>
+              {deudasSeleccionadas.some(esItemCuotaExtra) && !deudasSeleccionadas.some(esItemCondominioOrdinario)
+                ? '💳 DATOS BANCARIOS — CUOTA EXTRAORDINARIA (BS)'
+                : '💳 DATOS BANCARIOS CONDOMINIO (BS)'}
+            </p>
             {config?.banco && <DataRow label="Banco" value={config.banco} />}
             {config?.titular_cuenta && <DataRow label="Titular" value={config.titular_cuenta} />}
             {config?.cedula_cuenta && <DataRow label="Cédula / RIF" value={config.cedula_cuenta} />}
@@ -1476,7 +1630,11 @@ export function ReportarPagoModal({
           cuentaActivaTab === 'condominio'
         ) && metodo === 'pago_movil' && (
           <div style={{ background: 'rgba(139,92,246,0.07)', border: '1px solid rgba(139,92,246,0.2)', borderRadius: '14px', padding: '14px', marginBottom: '16px' }}>
-            <p style={{ color: '#a78bfa', fontSize: '12px', fontWeight: 700, marginBottom: '12px', letterSpacing: '0.05em' }}>📱 DATOS PAGO MÓVIL CONDOMINIO (BS)</p>
+            <p style={{ color: '#a78bfa', fontSize: '12px', fontWeight: 700, marginBottom: '12px', letterSpacing: '0.05em' }}>
+              {deudasSeleccionadas.some(esItemCuotaExtra) && !deudasSeleccionadas.some(esItemCondominioOrdinario)
+                ? '📱 DATOS PAGO MÓVIL — CUOTA EXTRAORDINARIA (BS)'
+                : '📱 DATOS PAGO MÓVIL CONDOMINIO (BS)'}
+            </p>
             {config?.pago_movil_banco && <DataRow label="Banco" value={config.pago_movil_banco} />}
             {config?.pago_movil_cedula && <DataRow label="Cédula / RIF" value={config.pago_movil_cedula} />}
             {config?.pago_movil_telefono && <DataRow label="Teléfono" value={config.pago_movil_telefono} />}

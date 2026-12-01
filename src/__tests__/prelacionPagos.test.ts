@@ -8,6 +8,10 @@ import {
   calcularMetricasGas,
   GasServicioData
 } from '../data/gasService'
+import {
+  resolverCategoriaServicioPago,
+  calcularDesgloseMontosServicio
+} from '../utils/pagoMeta'
 
 function buildFixtureGasData(): GasServicioData {
   return {
@@ -141,5 +145,128 @@ describe('prelacionPagos y consolidación de gas', () => {
     expect(metricas.capacidadTotal).toBe(2500)
     expect(metricas.litrosActuales).toBe(1500)
     expect(metricas.aptosSolventes).toBe(1)
+  })
+})
+
+describe('Separación de conceptos financieros: Gas, Condominio y Cuota Extraordinaria', () => {
+  it('clasifica correctamente una cuota extraordinaria explícita', () => {
+    const meta = parsePagoMeta(encodePagoMeta('Pago cuota ascensor', {
+      tipoServicio: 'cuota_extraordinaria',
+      soloCuotasEspeciales: true,
+      cuotaExtraMontoBs: 9285.5,
+      cuotaExtraMontoUsd: 10,
+      condominioMontoBs: 0,
+      condominioMontoUsd: 0,
+      cuotasEspeciales: [{
+        columnaId: 'col-ascensor',
+        titulo: 'Guayas Ascensor',
+        anio: 2026,
+        monto: 10,
+        moneda: 'USD'
+      }]
+    }))
+
+    expect(resolverCategoriaServicioPago(meta)).toBe('cuota_extraordinaria')
+    const desglose = calcularDesgloseMontosServicio(meta, 9285.5, 10)
+    expect(desglose.cuotaExtraUsd).toBe(10)
+    expect(desglose.cuotaExtraBs).toBe(9285.5)
+    expect(desglose.condominioUsd).toBe(0)
+    expect(desglose.gasUsd).toBe(0)
+  })
+
+  it('mapea registros históricos legados con soloCuotasEspeciales o adelanto hacia cuota_extraordinaria', () => {
+    const legacySoloCuota = parsePagoMeta(encodePagoMeta('Histórico', {
+      tipoServicio: 'condominio',
+      soloCuotasEspeciales: true,
+      condominioMontoBs: 5000,
+      condominioMontoUsd: 5.5,
+      cuotasEspeciales: [{
+        columnaId: 'col-legacy',
+        titulo: 'Impermeabilización',
+        anio: 2025,
+        monto: 5.5,
+        moneda: 'USD'
+      }]
+    }))
+
+    expect(resolverCategoriaServicioPago(legacySoloCuota)).toBe('cuota_extraordinaria')
+    const desgloseLegacy = calcularDesgloseMontosServicio(legacySoloCuota, 5000, 5.5)
+    expect(desgloseLegacy.cuotaExtraUsd).toBe(5.5)
+    expect(desgloseLegacy.cuotaExtraBs).toBe(5000)
+    expect(desgloseLegacy.condominioUsd).toBe(0)
+
+    const legacyAdelanto = parsePagoMeta(encodePagoMeta('Adelanto legado', {
+      tipoServicio: 'condominio',
+      esAdelantoCuotaFutura: true,
+      condominioMontoBs: 18571,
+      condominioMontoUsd: 20,
+      cuotasEspeciales: [{
+        columnaId: 'col-fut',
+        titulo: 'Cuota Futura',
+        anio: 2026,
+        monto: 20,
+        moneda: 'USD',
+        esAdelantado: true
+      }]
+    }))
+
+    expect(resolverCategoriaServicioPago(legacyAdelanto)).toBe('cuota_extraordinaria')
+    const desgloseAdelanto = calcularDesgloseMontosServicio(legacyAdelanto, 18571, 20)
+    expect(desgloseAdelanto.cuotaExtraUsd).toBe(20)
+    expect(desgloseAdelanto.condominioUsd).toBe(0)
+  })
+
+  it('mantiene separados gas, condominio ordinario y pagos mixtos de 3 vías', () => {
+    const metaGas = parsePagoMeta(encodePagoMeta('Gas nov', {
+      tipoServicio: 'gas',
+      gasMontoBs: 4642.75,
+      gasMontoUsd: 5
+    }))
+    expect(resolverCategoriaServicioPago(metaGas)).toBe('gas')
+    expect(calcularDesgloseMontosServicio(metaGas, 4642.75, 5)).toEqual({
+      servicio: 'gas',
+      gasBs: 4642.75,
+      gasUsd: 5,
+      condominioBs: 0,
+      condominioUsd: 0,
+      cuotaExtraBs: 0,
+      cuotaExtraUsd: 0
+    })
+
+    const metaCondo = parsePagoMeta(encodePagoMeta('Recibo ordinario', {
+      tipoServicio: 'condominio',
+      condominioMontoBs: 13928.25,
+      condominioMontoUsd: 15
+    }))
+    expect(resolverCategoriaServicioPago(metaCondo)).toBe('condominio')
+    expect(calcularDesgloseMontosServicio(metaCondo, 13928.25, 15)).toEqual({
+      servicio: 'condominio',
+      gasBs: 0,
+      gasUsd: 0,
+      condominioBs: 13928.25,
+      condominioUsd: 15,
+      cuotaExtraBs: 0,
+      cuotaExtraUsd: 0
+    })
+
+    const metaMixto = parsePagoMeta(encodePagoMeta('Pago consolidado 3 vías', {
+      tipoServicio: 'mixto',
+      gasMontoBs: 4642.75,
+      gasMontoUsd: 5,
+      condominioMontoBs: 13928.25,
+      condominioMontoUsd: 15,
+      cuotaExtraMontoBs: 9285.5,
+      cuotaExtraMontoUsd: 10
+    }))
+    expect(resolverCategoriaServicioPago(metaMixto)).toBe('mixto')
+    expect(calcularDesgloseMontosServicio(metaMixto, 27856.5, 30)).toEqual({
+      servicio: 'mixto',
+      gasBs: 4642.75,
+      gasUsd: 5,
+      condominioBs: 13928.25,
+      condominioUsd: 15,
+      cuotaExtraBs: 9285.5,
+      cuotaExtraUsd: 10
+    })
   })
 })

@@ -7,6 +7,7 @@ import { guardarDestinatariosUltimoReciboEnviado } from '../../../data/notificac
 import { getAlicuotaDecimal, formatAlicuotaPct, compararApartamentos } from '../../../utils/alicuota'
 import { generarPDFRecibo, ReciboTotalesFondosData } from '../../../utils/reciboPdfGenerator'
 import { obtenerLocales, actualizarLocal, LocalComercial } from '../../../data/localesService'
+import { appCache } from '../../../data/cacheService'
 import { getTasaBcvNumerica, obtenerTasaBcvConfiable } from '../../../utils/tasaBcvHelper'
 
 // ─── Types ─────────────────────────────────────────────────────────────────
@@ -106,6 +107,7 @@ export const AdminGenerarRecibos: React.FC = () => {
   const [cargoForm, setCargoForm]       = useState<{
     aptoId: string; tipo: CargoEspecial['tipo']; descripcion: string; monto_usd: string; monto_bs: string
   } | null>(null)
+  const [guardandoCargo, setGuardandoCargo] = useState(false)
 
   // Paso 3
   const [previewAptoIdx, setPreviewAptoIdx] = useState(0)
@@ -259,26 +261,46 @@ export const AdminGenerarRecibos: React.FC = () => {
     } finally { setLoading(false) }
   }, [mesStr])
 
-  useEffect(() => { cargarDatos() }, [mes, anio])
+  useEffect(() => { cargarDatos() }, [cargarDatos])
   useEffect(() => { setEsIndexado(!esHistorico) }, [esHistorico])
 
   // Cargar cargos especiales del mes y añadir automáticamente cargos de locales asignados NO SOLVENTES
   useEffect(() => {
     if (apartamentos.length === 0) return
+    let activo = true
     supabase.from('cargos_especiales')
       .select('id, apartamento_id, tipo, descripcion, monto_usd, monto_bs, mes_aplicacion')
       .gte('mes_aplicacion', mesStr).lte('mes_aplicacion', mesStr)
-      .then(({ data }) => {
-        const base: CargoEspecial[] = (data || []).filter(c => !c.id?.startsWith('cargo_local_'))
-        
+      .then(({ data, error }) => {
+        if (!activo) return
+        if (error) {
+          console.error('[AdminGenerarRecibos] Error cargando cargos_especiales:', error.message)
+          showToast(`❌ Error cargando cargos especiales: ${error.message}`)
+          return
+        }
+        const tasaBcvReal = getTasaBcvNumerica(config?.tasa_bcv_actual)
+        const base: CargoEspecial[] = (data || [])
+          .filter(c => !String(c.id || '').startsWith('cargo_local_'))
+          .map(c => {
+            const musd = Number(c.monto_usd) || 0
+            const rawMbs = Number(c.monto_bs) || 0
+            const mbs = rawMbs > 0 ? rawMbs : (tasaBcvReal > 0 ? Number((musd * tasaBcvReal).toFixed(2)) : 0)
+            return {
+              id: c.id,
+              apartamento_id: c.apartamento_id,
+              tipo: c.tipo,
+              descripcion: c.descripcion,
+              monto_usd: musd,
+              monto_bs: mbs
+            }
+          })
+
         // Locales activos que tienen apartamento asignado y están marcados como NO SOLVENTE
         const localesNoSolventesConApto = locales.filter(l => {
           if (l.estado !== 'activo' || !l.apartamento_id || Number(l.monto_usd) <= 0) return false
           const est = localesEstados[l.id] ?? (Number(l.deuda_actual_usd) > 0 ? 'no_solvente' : 'solvente')
           return est === 'no_solvente'
         })
-
-        const tasaBcvReal = getTasaBcvNumerica(config?.tasa_bcv_actual)
 
         const cargosDeLocales: CargoEspecial[] = localesNoSolventesConApto.map(l => ({
           id: `cargo_local_${l.id}`,
@@ -291,6 +313,7 @@ export const AdminGenerarRecibos: React.FC = () => {
 
         setCargos([...base, ...cargosDeLocales])
       })
+    return () => { activo = false }
   }, [apartamentos, locales, localesEstados, mesStr, config?.tasa_bcv_actual])
 
   // ── Funciones de ayuda para locales y fondos de reserva en el recibo ──
@@ -340,8 +363,11 @@ export const AdminGenerarRecibos: React.FC = () => {
     const fondoUsd    = subtotalUsd * (pctApto / 100)
     const fondoBs     = subtotalBs  * (pctApto / 100)
     const caps        = cargos.filter(c => c.apartamento_id === apto.id)
-    const cargosUsd   = caps.reduce((s, c) => s + c.monto_usd, 0)
-    const cargosBs    = caps.reduce((s, c) => s + (c.monto_bs || 0), 0)
+    const cargosUsd   = caps.reduce((s, c) => s + (Number(c.monto_usd) || 0), 0)
+    const cargosBs    = caps.reduce((s, c) => {
+      const mbs = Number(c.monto_bs) || 0
+      return s + (mbs > 0 ? mbs : Number(((Number(c.monto_usd) || 0) * tasaBcvCalculo).toFixed(2)))
+    }, 0)
     const totalUsd    = subtotalUsd + fondoUsd + cargosUsd
     const totalBs     = subtotalBs  + fondoBs  + cargosBs
     return {
@@ -357,23 +383,69 @@ export const AdminGenerarRecibos: React.FC = () => {
 
   // ── Cargo especial ───────────────────────────────────────────────────
   const agregarCargo = async () => {
-    if (!cargoForm?.descripcion || !cargoForm.monto_usd) return
-    const musd = parseFloat(cargoForm.monto_usd.replace(',', '.'))
-    const mbs  = parseFloat(String(cargoForm.monto_bs || '').replace(',', '.')) || 0
-    if (isNaN(musd) || musd <= 0) return
+    if (!cargoForm || guardandoCargo) return
+    const descLimpia = cargoForm.descripcion.trim()
+    if (!descLimpia) {
+      showToast('⚠️ Ingresa una descripción para el cargo especial.')
+      return
+    }
+    let musd = parseFloat(String(cargoForm.monto_usd || '').replace(',', '.')) || 0
+    let mbs  = parseFloat(String(cargoForm.monto_bs || '').replace(',', '.')) || 0
+    if (musd <= 0 && mbs > 0 && tasaBcvCalculo > 0) {
+      musd = Number((mbs / tasaBcvCalculo).toFixed(2))
+    } else if (mbs <= 0 && musd > 0 && tasaBcvCalculo > 0) {
+      mbs = Number((musd * tasaBcvCalculo).toFixed(2))
+    }
+    if (isNaN(musd) || musd <= 0) {
+      showToast('⚠️ Ingresa un monto válido en USD o Bs.')
+      return
+    }
 
-    const { data, error } = await supabase.from('cargos_especiales')
-      .insert({ apartamento_id: cargoForm.aptoId, tipo: cargoForm.tipo, descripcion: cargoForm.descripcion, monto_usd: musd, monto_bs: mbs, mes_aplicacion: mesStr })
-      .select().single()
-    if (error) { showToast(`❌ ${error.message}`); return }
-    setCargos(prev => [...prev, data])
-    setCargoForm(null)
-    showToast('✅ Cargo añadido')
+    setGuardandoCargo(true)
+    try {
+      const { data, error } = await supabase.from('cargos_especiales')
+        .insert({
+          apartamento_id: cargoForm.aptoId,
+          tipo: cargoForm.tipo,
+          descripcion: descLimpia,
+          monto_usd: Number(musd.toFixed(2)),
+          monto_bs: Number(mbs.toFixed(2)),
+          mes_aplicacion: mesStr
+        })
+        .select('id, apartamento_id, tipo, descripcion, monto_usd, monto_bs, mes_aplicacion')
+        .single()
+      if (error || !data) {
+        showToast(`❌ ${error?.message || 'No se pudo guardar el cargo especial'}`)
+        return
+      }
+      const cargoNormalizado: CargoEspecial = {
+        id: data.id,
+        apartamento_id: data.apartamento_id,
+        tipo: data.tipo,
+        descripcion: data.descripcion,
+        monto_usd: Number(data.monto_usd) || Number(musd.toFixed(2)),
+        monto_bs: Number(data.monto_bs) > 0 ? Number(data.monto_bs) : Number(mbs.toFixed(2))
+      }
+      setCargos(prev => [...prev, cargoNormalizado])
+      setCargoForm(null)
+      showToast('✅ Cargo añadido')
+    } finally {
+      setGuardandoCargo(false)
+    }
   }
 
   const eliminarCargo = async (id: string) => {
-    await supabase.from('cargos_especiales').delete().eq('id', id)
+    if (String(id).startsWith('cargo_local_')) {
+      showToast('ℹ️ Este cargo proviene del estado del local en el Paso 1.')
+      return
+    }
+    const { error } = await supabase.from('cargos_especiales').delete().eq('id', id)
+    if (error) {
+      showToast(`❌ No se pudo eliminar el cargo: ${error.message}`)
+      return
+    }
     setCargos(prev => prev.filter(c => c.id !== id))
+    showToast('🗑️ Cargo eliminado')
   }
 
   // ── Generar y Descargar PDF (Con visor y descarga directa) ───────────
@@ -506,8 +578,11 @@ export const AdminGenerarRecibos: React.FC = () => {
       }
     }
 
-    if (cargos.length > 0) {
-      await supabase.from('cargos_especiales').update({ aplicado: true }).in('id', cargos.map(c => c.id))
+    const cargosDbIds = cargos
+      .filter(c => !String(c.id).startsWith('cargo_local_'))
+      .map(c => c.id)
+    if (cargosDbIds.length > 0) {
+      await supabase.from('cargos_especiales').update({ aplicado: true }).in('id', cargosDbIds)
     }
 
     // 3.1 Sincronizar deudas de los locales en el sistema y portal de residentes
@@ -592,6 +667,9 @@ export const AdminGenerarRecibos: React.FC = () => {
       }
     }
 
+    if (ok > 0) {
+      appCache.invalidateTags(['recibos', 'saldos', 'mora'])
+    }
     setResultado({ ok, fail }); setEmitiendo(false); setPaso(4)
   }
 
@@ -1373,15 +1451,45 @@ export const AdminGenerarRecibos: React.FC = () => {
                       </div>
                       <div>
                         <label style={S.label}>Monto USD $</label>
-                        <input type="number" style={{ ...S.input, borderColor:'var(--color-accent, #f97316)', color:'var(--color-accent, #f97316)' }} placeholder="0.00" min="0" step="0.01"
-                          value={cargoForm.monto_usd} onChange={e => setCargoForm({...cargoForm, monto_usd: e.target.value})} />
+                        <input
+                          type="number"
+                          style={{ ...S.input, borderColor:'var(--color-accent, #f97316)', color:'var(--color-accent, #f97316)' }}
+                          placeholder="0.00"
+                          min="0"
+                          step="0.01"
+                          value={cargoForm.monto_usd}
+                          onChange={e => {
+                            const rawUsd = e.target.value
+                            const val = parseFloat(rawUsd.replace(',', '.')) || 0
+                            const autoBs = val > 0 && tasaBcvCalculo > 0 ? (val * tasaBcvCalculo).toFixed(2) : ''
+                            setCargoForm({ ...cargoForm, monto_usd: rawUsd, monto_bs: autoBs })
+                          }}
+                        />
                       </div>
                       <div>
                         <label style={S.label}>Monto Bs</label>
-                        <input type="number" style={{ ...S.input, borderColor:'#10b981', color:'#10b981' }} placeholder="0.00" min="0" step="0.01"
-                          value={cargoForm.monto_bs} onChange={e => setCargoForm({...cargoForm, monto_bs: e.target.value})} />
+                        <input
+                          type="number"
+                          style={{ ...S.input, borderColor:'#10b981', color:'#10b981' }}
+                          placeholder="0.00"
+                          min="0"
+                          step="0.01"
+                          value={cargoForm.monto_bs}
+                          onChange={e => {
+                            const rawBs = e.target.value
+                            const val = parseFloat(rawBs.replace(',', '.')) || 0
+                            const autoUsd = val > 0 && tasaBcvCalculo > 0 ? (val / tasaBcvCalculo).toFixed(2) : ''
+                            setCargoForm({ ...cargoForm, monto_bs: rawBs, monto_usd: autoUsd })
+                          }}
+                        />
                       </div>
-                      <button onClick={agregarCargo} style={{ ...S.btnPrimary, whiteSpace:'nowrap' }}>✓ Añadir</button>
+                      <button
+                        onClick={agregarCargo}
+                        disabled={guardandoCargo}
+                        style={{ ...S.btnPrimary, whiteSpace:'nowrap', opacity: guardandoCargo ? 0.6 : 1, cursor: guardandoCargo ? 'not-allowed' : 'pointer' }}
+                      >
+                        {guardandoCargo ? 'Guardando...' : '✓ Añadir'}
+                      </button>
                     </div>
                   )}
                 </div>

@@ -1,5 +1,5 @@
 import React from 'react'
-import { parsePagoMeta } from '../../../utils/pagoMeta'
+import { parsePagoMeta, resolverCategoriaServicioPago } from '../../../utils/pagoMeta'
 
 export interface DashboardPagoItem {
   id: string
@@ -83,8 +83,11 @@ export const DashboardPagosRecientesCard = React.memo<DashboardPagosRecientesCar
                             </span>
                           )
                         }
-                        if (m?.tipoServicio === 'gas') return <span style={{ fontSize: '10px', fontWeight: 800, color: '#fb923c', backgroundColor: 'rgba(249,115,22,0.16)', border: '1px solid rgba(249,115,22,0.3)', padding: '2px 7px', borderRadius: '6px' }}>⛽ Gas</span>
-                        if (m?.tipoServicio === 'mixto') return <span style={{ fontSize: '10px', fontWeight: 800, color: '#c084fc', backgroundColor: 'rgba(168,85,247,0.16)', border: '1px solid rgba(168,85,247,0.3)', padding: '2px 7px', borderRadius: '6px' }}>🔀 Mixto</span>
+                        const cat = resolverCategoriaServicioPago(m, pago.notas_admin)
+                        if (cat === 'cuota_extraordinaria') return <span style={{ fontSize: '10px', fontWeight: 800, color: '#a78bfa', backgroundColor: 'rgba(139,92,246,0.16)', border: '1px solid rgba(139,92,246,0.3)', padding: '2px 7px', borderRadius: '6px' }}>✨ Cuota Extra</span>
+                        if (cat === 'gas') return <span style={{ fontSize: '10px', fontWeight: 800, color: '#fb923c', backgroundColor: 'rgba(249,115,22,0.16)', border: '1px solid rgba(249,115,22,0.3)', padding: '2px 7px', borderRadius: '6px' }}>⛽ Gas</span>
+                        if (cat === 'mixto') return <span style={{ fontSize: '10px', fontWeight: 800, color: '#c084fc', backgroundColor: 'rgba(168,85,247,0.16)', border: '1px solid rgba(168,85,247,0.3)', padding: '2px 7px', borderRadius: '6px' }}>🔀 Mixto</span>
+                        if (m) return <span style={{ fontSize: '10px', fontWeight: 800, color: '#93c5fd', backgroundColor: 'rgba(59,130,246,0.16)', border: '1px solid rgba(59,130,246,0.3)', padding: '2px 7px', borderRadius: '6px' }}>🏢 Condominio</span>
                         return null
                       })()}
                     </div>

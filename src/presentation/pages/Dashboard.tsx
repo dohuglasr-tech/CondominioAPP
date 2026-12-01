@@ -19,7 +19,7 @@ import { obtenerSaldoAFavorApartamento } from '../../data/saldoFavorService'
 import { esReciboIndexado } from '../../utils/indexacionHelper'
 import { getTasaBcvNumerica } from '../../utils/tasaBcvHelper'
 import { obtenerResumenGasApartamento, obtenerDeudaGasApartamento, DeudaApartamentoGas } from '../../data/gasService'
-import { parsePagoMeta } from '../../utils/pagoMeta'
+import { parsePagoMeta, resolverCategoriaServicioPago } from '../../utils/pagoMeta'
 import { obtenerLocalesPorApartamento, LocalComercial } from '../../data/localesService'
 import { obtenerJunta, MiembroJunta } from '../../data/juntaService'
 import { ModalCartaSolvencia } from '../components/ModalCartaSolvencia'
@@ -67,7 +67,7 @@ export function Dashboard() {
   const residenteNombre = p?.nombre_completo || 'Propietario'
 
   const [modalOpen, setModalOpen] = useState(false)
-  const [modalTipoPago, setModalTipoPago] = useState<'todos' | 'gas' | 'condominio'>('todos')
+  const [modalTipoPago, setModalTipoPago] = useState<'todos' | 'gas' | 'condominio' | 'cuota_extraordinaria'>('todos')
   const [modalCuotaAdelanto, setModalCuotaAdelanto] = useState<{ cuotaId: string; modo: 'total' | 'abono' } | null>(null)
   const [ocultarSaldos, setOcultarSaldos] = useState(false)
   const [alicuota, setAlicuota] = useState<number>(1.59)
@@ -106,66 +106,84 @@ export function Dashboard() {
     }
   }, [aptoNumero, apartamentoId, residenteNombre, perfil?.rol, aptDetalle?.numero])
 
-  // ── Cálculo consolidado y desglose de deudas ──────────────────────────────
-  // Si el recibo no está indexado (o la deuda es manual en Bs), queda fija en Bolívares.
-  // Si está indexado, se ancla al Dólar y se multiplica por la tasa BCV del día en curso.
-  let deudaFijaBs = 0
-  let deudaIndexadaUsd = 0
+  // ── Cálculo consolidado y desglose estricto por servicio ──────────────────
+  // 1. Condominio Ordinario (recibos mensuales ordinarios + deuda anterior base)
+  // 2. Cuota Extraordinaria (cuotas extraordinarias cronometradas / especiales)
+  // 3. Gas Comunal (gasService)
+  let condOrdFijaBs = 0
+  let condOrdIndexadaUsd = 0
+  let cuotaExtraFijaBs = 0
+  let cuotaExtraIndexadaUsd = 0
 
   if (recibosPendientesList.length > 0) {
     recibosPendientesList.forEach(r => {
       if (esReciboIndexado(r, config?.fecha_inicio_gestion)) {
-        deudaIndexadaUsd += Number(r.total_usd || 0)
+        condOrdIndexadaUsd += Number(r.total_usd || 0)
       } else {
-        deudaFijaBs += Number(r.total_bs || 0)
+        condOrdFijaBs += Number(r.total_bs || 0)
       }
     })
   } else if (reciboPendiente) {
     if (esReciboIndexado(reciboPendiente, config?.fecha_inicio_gestion)) {
-      deudaIndexadaUsd += Number(reciboPendiente.total_usd || 0)
+      condOrdIndexadaUsd += Number(reciboPendiente.total_usd || 0)
     } else {
-      deudaFijaBs += Number(reciboPendiente.total_bs || 0)
+      condOrdFijaBs += Number(reciboPendiente.total_bs || 0)
     }
   }
 
-  // Deuda manual (exclusivamente el componente manual para no duplicar los recibos)
+  // Separar estrictamente deuda histórica ordinaria vs cuotas extraordinarias desde moraRecord
   if (moraRecord && (moraRecord.estado === 'activo' || !moraRecord.estado)) {
-    const yaSeContaronRecibos = recibosPendientesList.length > 0 || Boolean(reciboPendiente)
-    let manualBs = 0
-    let manualUsd = 0
-
-    if (yaSeContaronRecibos) {
-      if (moraRecord.desglose?.items && moraRecord.desglose.items.length > 0) {
-        moraRecord.desglose.items.forEach(it => {
-          if (it.estado === 'pendiente') {
-            if (it.moneda === 'BS') manualBs += Number(it.monto || 0)
-            else manualUsd += Number(it.monto || 0)
-          }
-        })
-      } else {
-        manualBs = Number(moraRecord.monto_manual_bs || 0)
-        manualUsd = Number(moraRecord.monto_manual_usd || 0)
+    const desg = moraRecord.desglose
+    if (desg) {
+      if (desg.deuda_base_2025 && desg.deuda_base_2025.monto > 0.01) {
+        if (desg.deuda_base_2025.moneda === 'BS') condOrdFijaBs += Number(desg.deuda_base_2025.monto)
+        else condOrdIndexadaUsd += Number(desg.deuda_base_2025.monto)
       }
-    } else {
-      manualBs = Number(moraRecord.monto_bs || 0)
-      manualUsd = Number(moraRecord.monto_usd || 0)
-    }
+      const legacyUsdItem = desg.items?.find(it => it.id === 'deuda_anterior_usd' && it.estado === 'pendiente' && it.monto > 0.01)
+      if (legacyUsdItem) {
+        condOrdIndexadaUsd += Number(legacyUsdItem.monto)
+      }
 
-    if (manualBs > 0.05) deudaFijaBs += manualBs
-    if (manualUsd > 0.05) deudaIndexadaUsd += manualUsd
+      const cargosExtraHist = [desg.cable_viajero, desg.guaya, desg.arreglo]
+      cargosExtraHist.forEach(ch => {
+        if (ch && ch.monto > 0.01) {
+          if (ch.moneda === 'BS') cuotaExtraFijaBs += Number(ch.monto)
+          else cuotaExtraIndexadaUsd += Number(ch.monto)
+        }
+      })
+
+      ;(desg.cuotas_especiales || []).forEach(ce => {
+        if (ce.estado === 'pendiente' && ce.monto > 0.01) {
+          if (ce.moneda === 'BS') cuotaExtraFijaBs += Number(ce.monto)
+          else cuotaExtraIndexadaUsd += Number(ce.monto)
+        }
+      })
+    } else if (recibosPendientesList.length === 0 && !reciboPendiente) {
+      const mBs = Number(moraRecord.monto_bs || 0)
+      const mUsd = Number(moraRecord.monto_usd || 0)
+      if (mBs > 0.05) condOrdFijaBs += mBs
+      if (mUsd > 0.05) condOrdIndexadaUsd += mUsd
+    }
   }
 
+  const deudaFijaBs = condOrdFijaBs + cuotaExtraFijaBs
+  const deudaIndexadaUsd = condOrdIndexadaUsd + cuotaExtraIndexadaUsd
   const deudaIndexadaBs = deudaIndexadaUsd * tasaValida
   const deudaBs = deudaFijaBs + deudaIndexadaBs
   const deudaUsd = (deudaFijaBs > 0 && tasaValida > 0 ? deudaFijaBs / tasaValida : 0) + deudaIndexadaUsd
   const tieneDeudaFijaBs = deudaFijaBs > 0.05
-  const tieneDeudaReal = deudaBs > 0.05 || (recibosPendientesList.length > 0)
   const fmtBs = (m: number) => (Number(m) || 0).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
-  // ── Sincronización de Deuda Total: Condominio + Servicio de Gas + Locales ──
-  const deudaCondominioBs = deudaBs
-  const deudaCondominioUsd = deudaUsd
-  const tieneDeudaCondominio = tieneDeudaReal
+  // ── Sincronización de Deuda Total: Condominio Ordinario + Cuota Extraordinaria + Gas + Locales ──
+  const deudaCondominioBs = condOrdFijaBs + (condOrdIndexadaUsd * tasaValida)
+  const deudaCondominioUsd = (condOrdFijaBs > 0 && tasaValida > 0 ? condOrdFijaBs / tasaValida : 0) + condOrdIndexadaUsd
+  const tieneDeudaCondominio = deudaCondominioBs > 0.05 || deudaCondominioUsd > 0.05 || (recibosPendientesList.length > 0)
+
+  const deudaCuotaExtraBs = cuotaExtraFijaBs + (cuotaExtraIndexadaUsd * tasaValida)
+  const deudaCuotaExtraUsd = (cuotaExtraFijaBs > 0 && tasaValida > 0 ? cuotaExtraFijaBs / tasaValida : 0) + cuotaExtraIndexadaUsd
+  const tieneDeudaCuotaExtra = deudaCuotaExtraBs > 0.05 || deudaCuotaExtraUsd > 0.05
+
+  const tieneDeudaReal = tieneDeudaCondominio || tieneDeudaCuotaExtra
 
   const deudaGasBs = deudaGas?.tieneDeuda ? Number(deudaGas.montoBs || 0) : 0
   const deudaGasUsd = deudaGas?.tieneDeuda ? Number(deudaGas.montoUsd || 0) : 0
@@ -175,9 +193,9 @@ export function Dashboard() {
   const deudaLocalesBs = localesAsignados.reduce((acc, l) => acc + (Number(l.deuda_actual_bs) || 0), 0)
   const tieneDeudaLocales = deudaLocalesUsd > 0.05
 
-  const deudaTotalConsolidadaBs = deudaCondominioBs + deudaGasBs + deudaLocalesBs
-  const deudaTotalConsolidadaUsd = deudaCondominioUsd + deudaGasUsd + deudaLocalesUsd
-  const tieneDeudaTotal = tieneDeudaCondominio || tieneDeudaGas || tieneDeudaLocales
+  const deudaTotalConsolidadaBs = deudaCondominioBs + deudaCuotaExtraBs + deudaGasBs + deudaLocalesBs
+  const deudaTotalConsolidadaUsd = deudaCondominioUsd + deudaCuotaExtraUsd + deudaGasUsd + deudaLocalesUsd
+  const tieneDeudaTotal = tieneDeudaCondominio || tieneDeudaCuotaExtra || tieneDeudaGas || tieneDeudaLocales
 
   // ── Lógica estricta de "Diferencia de pago" vs "No está al día / Deuda pendiente" ──
   // La diferencia SOLO aplica cuando:
@@ -282,6 +300,7 @@ export function Dashboard() {
   const estaSolvente = Boolean(
     !tieneDeudaTotal &&
     !tieneDeudaCondominio &&
+    !tieneDeudaCuotaExtra &&
     !tieneDeudaGas &&
     !tieneDeudaMoraActiva &&
     recibosPendientesList.length === 0 &&
@@ -827,22 +846,28 @@ export function Dashboard() {
                 </span>
               ) : tieneDeudaTotal ? (
                 <span style={{
-                  backgroundColor: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                  backgroundColor: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                     ? 'rgba(249, 115, 22, 0.15)'
-                    : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
-                      ? 'rgba(236, 72, 153, 0.15)'
-                      : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)')),
-                  color: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                    : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                      ? 'rgba(234, 179, 8, 0.16)'
+                      : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                        ? 'rgba(236, 72, 153, 0.15)'
+                        : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)')),
+                  color: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                     ? '#fb923c'
-                    : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
-                      ? '#f472b6'
-                      : (aplicaDiferencia ? '#38bdf8' : '#ef4444')),
+                    : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                      ? '#facc15'
+                      : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                        ? '#f472b6'
+                        : (aplicaDiferencia ? '#38bdf8' : '#ef4444')),
                   border: `1px solid ${
-                    tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                    tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                       ? 'rgba(249, 115, 22, 0.35)'
-                      : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
-                        ? 'rgba(236, 72, 153, 0.35)'
-                        : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.35)' : 'rgba(239, 68, 68, 0.3)'))
+                      : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                        ? 'rgba(234, 179, 8, 0.4)'
+                        : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                          ? 'rgba(236, 72, 153, 0.35)'
+                          : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.35)' : 'rgba(239, 68, 68, 0.3)'))
                   }`,
                   borderRadius: '999px',
                   padding: '3px 10px',
@@ -852,13 +877,15 @@ export function Dashboard() {
                   alignItems: 'center',
                   gap: '5px'
                 }}>
-                  {tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                  {tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                     ? '⛽ Solo Cuota de Gas Pendiente'
-                    : tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
+                    : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                    ? '✨ Solo Cuota Extraordinaria Pendiente'
+                    : tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
                     ? '🏬 Solo Deuda de Local Pendiente'
                     : aplicaDiferencia
                     ? '🔵 Diferencia Pendiente'
-                    : (tieneDeudaCondominio && tieneDeudaGas) || (tieneDeudaCondominio && tieneDeudaLocales) || (tieneDeudaGas && tieneDeudaLocales)
+                    : [tieneDeudaCondominio, tieneDeudaCuotaExtra, tieneDeudaGas, tieneDeudaLocales].filter(Boolean).length > 1
                     ? '🔴 No está al día · Deudas Pendientes'
                     : '🔴 No está al día · Deuda Pendiente'}
                 </span>
@@ -884,7 +911,7 @@ export function Dashboard() {
               </span>
             </div>
 
-            {/* ── DESGLOSE SINCRONIZADO: CONDOMINIO VS GAS COMUNAL (MÓVIL) ── */}
+            {/* ── DESGLOSE SINCRONIZADO: CONDOMINIO VS CUOTA EXTRAORDINARIA VS GAS (MÓVIL) ── */}
             <div style={{
               backgroundColor: 'rgba(255, 255, 255, 0.04)',
               border: '1px solid rgba(255, 255, 255, 0.08)',
@@ -897,14 +924,14 @@ export function Dashboard() {
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ color: '#94a3b8', fontSize: '10.5px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                  Desglose Sincronizado de Deuda:
+                  Desglose Sincronizado por Servicio:
                 </span>
                 <span style={{ fontSize: '10px', color: '#38bdf8', fontWeight: 700 }}>
                   Tiempo Real
                 </span>
               </div>
 
-              {/* Fila Condominio */}
+              {/* Fila Condominio Ordinario */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ color: '#cbd5e1', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <span>🏢</span> Condominio Ordinario:
@@ -916,6 +943,23 @@ export function Dashboard() {
                   {tieneDeudaCondominio && (
                     <span style={{ color: '#8e8e93', fontSize: '10px', display: 'block' }}>
                       {ocultarSaldos ? '••••' : `≈ $${deudaCondominioUsd.toFixed(2)} USD`}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Fila Cuota Extraordinaria */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '8px', borderTop: '1px dashed rgba(255, 255, 255, 0.08)' }}>
+                <span style={{ color: '#fde68a', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span>✨</span> Cuota Extraordinaria:
+                </span>
+                <div style={{ textAlign: 'right' }}>
+                  <span style={{ color: tieneDeudaCuotaExtra ? '#facc15' : (cuotasExtraProgramadas.length > 0 ? '#38bdf8' : '#22c55e'), fontWeight: 800, fontSize: '12.5px' }}>
+                    {ocultarSaldos ? '••••' : (tieneDeudaCuotaExtra ? `Bs. ${fmtBs(deudaCuotaExtraBs)}` : (cuotasExtraProgramadas.length > 0 ? 'Programada 🗓️' : 'Solvente ✅'))}
+                  </span>
+                  {tieneDeudaCuotaExtra && (
+                    <span style={{ color: '#fde047', fontSize: '10px', display: 'block', fontWeight: 700 }}>
+                      {ocultarSaldos ? '••••' : `≈ $${deudaCuotaExtraUsd.toFixed(2)} USD`}
                     </span>
                   )}
                 </div>
@@ -962,7 +1006,7 @@ export function Dashboard() {
 
               {/* Botones de Pago Específicos para el Residente */}
               {tieneDeudaTotal && (
-                <div style={{ display: 'flex', gap: '6px', marginTop: '4px', paddingTop: '8px', borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '4px', paddingTop: '8px', borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
                   {tieneDeudaGas && (
                     <button
                       onClick={() => {
@@ -970,7 +1014,7 @@ export function Dashboard() {
                         setModalOpen(true)
                       }}
                       style={{
-                        flex: 1,
+                        flex: '1 1 110px',
                         backgroundColor: 'rgba(249, 115, 22, 0.16)',
                         color: 'var(--color-accent, #f97316)',
                         border: '1px solid rgba(249, 115, 22, 0.35)',
@@ -991,7 +1035,7 @@ export function Dashboard() {
                         setModalOpen(true)
                       }}
                       style={{
-                        flex: 1,
+                        flex: '1 1 110px',
                         backgroundColor: 'rgba(59, 130, 246, 0.16)',
                         color: '#60a5fa',
                         border: '1px solid rgba(59, 130, 246, 0.35)',
@@ -1005,13 +1049,34 @@ export function Dashboard() {
                       Pagar Cond. 🏢
                     </button>
                   )}
+                  {tieneDeudaCuotaExtra && (
+                    <button
+                      onClick={() => {
+                        setModalTipoPago('cuota_extraordinaria')
+                        setModalOpen(true)
+                      }}
+                      style={{
+                        flex: '1 1 120px',
+                        backgroundColor: 'rgba(234, 179, 8, 0.16)',
+                        color: '#facc15',
+                        border: '1px solid rgba(234, 179, 8, 0.4)',
+                        borderRadius: '8px',
+                        padding: '7px 6px',
+                        fontSize: '11px',
+                        fontWeight: 800,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Pagar Cuota Extra ✨
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       setModalTipoPago('todos')
                       setModalOpen(true)
                     }}
                     style={{
-                      flex: 1,
+                      flex: '1 1 120px',
                       backgroundColor: 'var(--color-accent, #f97316)',
                       color: '#fff',
                       border: 'none',
@@ -1117,10 +1182,10 @@ export function Dashboard() {
             }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ color: '#8e8e93', fontSize: '10px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '4px' }}>
-                  MES ACTUAL
+                  TOTAL USD
                 </div>
                 <div style={{ color: '#fff', fontSize: '13px', fontWeight: 800, overflowWrap: 'anywhere' }}>
-                  {ocultarSaldos ? '••••' : `$${deudaUsd.toFixed(2)}`}
+                  {ocultarSaldos ? '••••' : `$${deudaTotalConsolidadaUsd.toFixed(2)}`}
                 </div>
               </div>
 
@@ -1382,7 +1447,7 @@ export function Dashboard() {
                           <button
                             type="button"
                             onClick={() => {
-                              setModalTipoPago('condominio')
+                              setModalTipoPago('cuota_extraordinaria')
                               setModalCuotaAdelanto({ cuotaId: ce.id, modo: 'total' })
                               setModalOpen(true)
                             }}
@@ -1404,7 +1469,7 @@ export function Dashboard() {
                           <button
                             type="button"
                             onClick={() => {
-                              setModalTipoPago('condominio')
+                              setModalTipoPago('cuota_extraordinaria')
                               setModalCuotaAdelanto({ cuotaId: ce.id, modo: 'abono' })
                               setModalOpen(true)
                             }}
@@ -1448,7 +1513,7 @@ export function Dashboard() {
                 </span>
                 <button
                   onClick={() => {
-                    setModalTipoPago('condominio')
+                    setModalTipoPago('cuota_extraordinaria')
                     setModalOpen(true)
                   }}
                   style={{
@@ -1627,7 +1692,10 @@ export function Dashboard() {
                   {esDiferencia ? 'Ver detalle' : 'Ver mora'}
                 </button>
                 <button
-                  onClick={() => setModalOpen(true)}
+                  onClick={() => {
+                    setModalTipoPago(esSoloExtraVigente || esSoloExtraVencida ? 'cuota_extraordinaria' : 'condominio')
+                    setModalOpen(true)
+                  }}
                   style={{
                     flex: 1,
                     background: 'var(--color-brand-gradient, linear-gradient(135deg, #fb923c 0%, #f97316 100%))',
@@ -1856,6 +1924,7 @@ export function Dashboard() {
                             </span>
                             {(() => {
                               const m = parsePagoMeta(pago.notas_admin)
+                              const cat = resolverCategoriaServicioPago(m, pago.notas_admin)
                               if (m?.esAdelantoCuotaFutura) {
                                 return (
                                   <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#38bdf8', backgroundColor: 'rgba(14,165,233,0.16)', padding: '1px 6px', borderRadius: '4px' }}>
@@ -1863,9 +1932,10 @@ export function Dashboard() {
                                   </span>
                                 )
                               }
-                              if (m?.tipoServicio === 'gas') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#fb923c', backgroundColor: 'rgba(249,115,22,0.16)', padding: '1px 6px', borderRadius: '4px' }}>⛽ Gas</span>
-                              if (m?.tipoServicio === 'mixto') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#c084fc', backgroundColor: 'rgba(168,85,247,0.16)', padding: '1px 6px', borderRadius: '4px' }}>🔀 Mixto</span>
-                              return null
+                              if (cat === 'gas') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#fb923c', backgroundColor: 'rgba(249,115,22,0.16)', padding: '1px 6px', borderRadius: '4px' }}>⛽ Gas</span>
+                              if (cat === 'cuota_extraordinaria') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#facc15', backgroundColor: 'rgba(234,179,8,0.16)', padding: '1px 6px', borderRadius: '4px' }}>✨ Cuota Extra</span>
+                              if (cat === 'mixto') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#c084fc', backgroundColor: 'rgba(168,85,247,0.16)', padding: '1px 6px', borderRadius: '4px' }}>🔀 Mixto</span>
+                              return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#60a5fa', backgroundColor: 'rgba(59,130,246,0.14)', padding: '1px 6px', borderRadius: '4px' }}>🏢 Condominio</span>
                             })()}
                           </div>
                           <div style={{ color: '#8e8e93', fontSize: '11px', marginTop: '1px' }}>
@@ -1994,647 +2064,6 @@ export function Dashboard() {
             </div>
           </div>
 
-          {/* ALERTA DE MORA / RECIBO DESKTOP (Si aplica y tiene deuda real exigible) */}
-          {moraRecord && tieneDeudaReal && (() => {
-            const tasaCfg = getTasaConfig(moraRecord.tasa_riesgo)
-            const esDiferencia = aplicaDiferencia
-            const esSoloExtraVigente = soloCuotasExtraActivas && !tieneCuotaExtraVencida && !esDiferencia
-            const esSoloExtraVencida = soloCuotasExtraActivas && tieneCuotaExtraVencida && !esDiferencia
-            const nombresExtraTexto = cuotasExtraActivas.map(c => c.label).join(', ')
-            const conceptoGeneralMora = tieneDeudaAnterior && cuotasExtraActivas.length > 0
-              ? 'deuda anterior y Cuota(s) Extraordinaria(s) por un total de'
-              : tieneDeudaAnterior
-              ? 'deuda anterior acumulada de'
-              : cuotasExtraActivas.length > 0 && tieneRecibosMora
-              ? 'recibo(s) pendiente(s) y Cuota(s) Extraordinaria(s) por un total de'
-              : 'recibos pendientes acumulados de'
-            const accentDesktop = esDiferencia
-              ? '#38bdf8'
-              : esSoloExtraVigente
-              ? '#eab308'
-              : (moraRecord.tasa_riesgo === 'azul' ? '#ef4444' : tasaCfg.color)
-            return (
-            <div style={{
-              background: esDiferencia
-                ? 'linear-gradient(135deg, rgba(14, 165, 233, 0.16) 0%, rgba(3, 105, 161, 0.16) 100%)'
-                : esSoloExtraVigente
-                ? 'linear-gradient(135deg, rgba(234, 179, 8, 0.14) 0%, rgba(202, 138, 4, 0.08) 100%)'
-                : 'linear-gradient(135deg, rgba(239, 68, 68, 0.12) 0%, rgba(185, 28, 28, 0.12) 100%)',
-              border: `2px solid ${accentDesktop}`,
-              borderRadius: '20px',
-              padding: '18px 24px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '14px',
-              marginBottom: '24px',
-              boxShadow: `0 8px 30px rgba(0, 0, 0, 0.5), 0 0 16px ${accentDesktop}35`
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: '1 1 280px', minWidth: 0 }}>
-                <span style={{ fontSize: '32px', flexShrink: 0 }}>{esDiferencia ? '💳' : esSoloExtraVigente ? '✨' : (moraRecord.tasa_riesgo === 'azul' ? '🔴' : '⚠️')}</span>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                    <span style={{ fontWeight: 800, fontSize: '16px', color: '#fff' }}>
-                      {esDiferencia
-                        ? `Tu Apartamento (${moraRecord.apartamento_numero}) tiene un saldo pendiente en su último recibo`
-                        : esSoloExtraVigente
-                        ? `Tu Apartamento (${moraRecord.apartamento_numero}) · Cuota Extraordinaria Vigente`
-                        : esSoloExtraVencida
-                        ? `Tu Apartamento (${moraRecord.apartamento_numero}) · Cuota Extraordinaria Vencida`
-                        : moraRecord.tasa_riesgo === 'azul'
-                        ? `Tu Apartamento (${moraRecord.apartamento_numero}) no está al día · Recibo del Mes al Cobro`
-                        : `Tu Apartamento (${moraRecord.apartamento_numero}) no está al día · En Lista de Mora`}
-                    </span>
-                    <span style={{
-                      fontSize: '11px', fontWeight: 800,
-                      color: accentDesktop,
-                      background: esDiferencia ? 'rgba(56, 189, 248, 0.15)' : esSoloExtraVigente ? 'rgba(234, 179, 8, 0.16)' : (moraRecord.tasa_riesgo === 'azul' ? 'rgba(239, 68, 68, 0.15)' : tasaCfg.bg),
-                      border: `1px solid ${accentDesktop}55`,
-                      padding: '2px 8px', borderRadius: '999px'
-                    }}>
-                      {esDiferencia
-                        ? '🔵 Diferencia Pendiente'
-                        : esSoloExtraVigente
-                        ? '✨ Cuota Extraordinaria'
-                        : esSoloExtraVencida
-                        ? '⚠️ Cuota Extraordinaria Vencida'
-                        : (moraRecord.tasa_riesgo === 'azul' ? '🔴 No está al día' : tasaCfg.badgeText)}
-                    </span>
-                  </div>
-                  <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#cbd5e1' }}>
-                    {esDiferencia ? (
-                      tieneSaldoAFavor ? (
-                        <>
-                          Tienes saldo a favor aplicado. Te queda por pagar una diferencia de: <strong style={{ color: '#38bdf8' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Reporta tu pago para mantener tu solvencia al 100%.
-                        </>
-                      ) : (
-                        <>
-                          Le queda por pagar la diferencia de su último recibo: <strong style={{ color: '#38bdf8' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Reporta tu pago para mantener tu solvencia al 100%.
-                        </>
-                      )
-                    ) : esSoloExtraVigente ? (
-                      <>
-                        Tienes una <strong>Cuota Extraordinaria</strong> vigente al cobro ({nombresExtraTexto}) por{' '}
-                        <strong style={{ color: '#facc15' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Cancélala dentro de su plazo para conservar tu solvencia.
-                      </>
-                    ) : esSoloExtraVencida ? (
-                      <>
-                        Presentas una <strong>Cuota Extraordinaria</strong> vencida ({nombresExtraTexto}) por{' '}
-                        <strong style={{ color: '#f87171' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Regulariza tu saldo para recuperar tu solvencia.
-                      </>
-                    ) : moraRecord.tasa_riesgo === 'azul' ? (
-                      <>
-                        Tu apartamento no está al día. Tienes el recibo del mes emitido (&lt;1 mes) con un monto de{' '}
-                        <strong style={{ color: '#f87171' }}>${deudaUsd.toFixed(2)} USD</strong>. Cancela dentro del plazo para regularizar tu solvencia comunitaria.
-                      </>
-                    ) : (
-                      <>
-                        Tu apartamento no está al día. Presentas <strong>{moraRecord.meses_deuda} meses de atraso</strong> con {conceptoGeneralMora}{' '}
-                        <strong style={{ color: 'var(--color-accent, #f97316)' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Regulariza tu saldo para evitar recargos legales.
-                      </>
-                    )}
-                  </p>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: '10px' }}>
-                <button
-                  onClick={() => navigate('/recibos?filtro=pendientes')}
-                  style={{
-                    background: 'rgba(255, 255, 255, 0.08)',
-                    border: '1px solid rgba(255, 255, 255, 0.16)',
-                    color: '#fff',
-                    padding: '9px 16px',
-                    borderRadius: '10px',
-                    fontSize: '13px',
-                    fontWeight: 700,
-                    cursor: 'pointer'
-                  }}
-                >
-                  {esDiferencia ? 'Ver detalle' : 'Ver mora'}
-                </button>
-                <button
-                  onClick={() => setModalOpen(true)}
-                  style={{
-                    background: 'var(--color-brand-gradient, linear-gradient(135deg, #fb923c 0%, #f97316 100%))',
-                    border: 'none',
-                    color: '#fff',
-                    padding: '9px 18px',
-                    borderRadius: '10px',
-                    fontSize: '13px',
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    boxShadow: 'var(--color-brand-shadow, 0 2px 12px rgba(249, 115, 22, 0.4))'
-                  }}
-                >
-                  Reportar Pago
-                </button>
-              </div>
-            </div>
-            )
-          })()}
-
-          {/* ── PRÓXIMOS CARGOS / CUOTAS EXTRAORDINARIAS PROGRAMADAS (DESKTOP) ── */}
-          {cuotasExtraProgramadas.length > 0 && (
-            <div style={{
-              background: isLight
-                ? 'linear-gradient(135deg, #eff6ff 0%, #ffffff 100%)'
-                : 'linear-gradient(135deg, rgba(14, 165, 233, 0.12) 0%, rgba(15, 23, 42, 0.94) 100%)',
-              border: isLight ? '1px solid #bae6fd' : '1px solid rgba(56, 189, 248, 0.35)',
-              borderRadius: '20px',
-              padding: '18px 24px',
-              marginBottom: '24px',
-              boxShadow: isLight ? '0 6px 20px rgba(14, 165, 233, 0.08)' : '0 8px 26px rgba(0, 0, 0, 0.45)'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <span style={{ fontSize: '20px' }}>🗓️</span>
-                  <div>
-                    <div style={{ color: isLight ? '#0369a1' : '#38bdf8', fontSize: '13px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                      Próximo Cargo · Cuota Extraordinaria Programada ({cuotasExtraProgramadas.length})
-                    </div>
-                    <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '12px' }}>
-                      Este cargo aún no se suma a tu deuda actual ni afecta tu solvencia. Entrará en vigencia a partir de la fecha indicada por la administración.
-                    </div>
-                  </div>
-                </div>
-                <span style={{
-                  backgroundColor: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.16)',
-                  color: isLight ? '#0369a1' : '#7dd3fc',
-                  border: isLight ? '1px solid #7dd3fc' : '1px solid rgba(56, 189, 248, 0.35)',
-                  borderRadius: '999px',
-                  padding: '5px 12px',
-                  fontSize: '11px',
-                  fontWeight: 800
-                }}>
-                  Programado · No exigible aún
-                </span>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '10px' }}>
-                {cuotasExtraProgramadas.map(ce => {
-                  const pagadaAdelantado = ce.estado === 'pagado' && Boolean(ce.pagadoPorAdelantado)
-                  const abonado = Number(ce.abonado || 0)
-                  const montoOrig = Number(ce.montoOriginal || ce.monto || abonado)
-                  const tieneAbono = !pagadaAdelantado && abonado > 0.01
-                  const pctAbono = montoOrig > 0 ? Math.min(100, Math.round((abonado / montoOrig) * 100)) : 0
-                  return (
-                    <div key={ce.id} className="domus-cuota-item" style={{
-                      backgroundColor: isLight ? '#f8fafc' : 'rgba(0,0,0,0.28)',
-                      border: pagadaAdelantado
-                        ? (isLight ? '1px solid #86efac' : '1px solid rgba(34, 197, 94, 0.35)')
-                        : (isLight ? '1px solid #cbd5e1' : '1px solid rgba(56,189,248,0.2)'),
-                      borderRadius: '14px',
-                      padding: '14px 16px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '10px'
-                    }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                            <span style={{
-                              fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
-                              backgroundColor: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.18)',
-                              color: isLight ? '#0369a1' : '#7dd3fc'
-                            }}>Cuota Extraordinaria</span>
-                            {pagadaAdelantado && (
-                              <span style={{
-                                fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
-                                backgroundColor: isLight ? '#dcfce7' : 'rgba(34, 197, 94, 0.18)',
-                                color: isLight ? '#15803d' : '#4ade80'
-                              }}>✅ Pagada por adelantado</span>
-                            )}
-                            {tieneAbono && (
-                              <span style={{
-                                fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
-                                backgroundColor: isLight ? '#fef3c7' : 'rgba(245, 158, 11, 0.18)',
-                                color: isLight ? '#b45309' : '#fbbf24'
-                              }}>🌗 Abonada parcialmente</span>
-                            )}
-                          </div>
-                          <div style={{ color: isLight ? '#0f172a' : '#fff', fontSize: '13.5px', fontWeight: 700 }}>{ce.label}</div>
-                          {ce.descripcion && (
-                            <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '11.5px', marginTop: '3px', lineHeight: 1.4 }}>{ce.descripcion}</div>
-                          )}
-                          <div style={{ fontSize: '11px', color: pagadaAdelantado ? (isLight ? '#15803d' : '#4ade80') : (isLight ? '#0369a1' : '#38bdf8'), fontWeight: 700, marginTop: '5px' }}>
-                            {pagadaAdelantado
-                              ? `Liquidada al 100% · No generará deuda el ${formatearFechaCortaEs(ce.fechaEmision)}`
-                              : `📅 Cobro a partir del ${formatearFechaCortaEs(ce.fechaEmision)}${ce.fechaLimite ? ` · Fecha límite: ${formatearFechaCortaEs(ce.fechaLimite)}` : ''}`}
-                          </div>
-                        </div>
-                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                          <div style={{
-                            color: pagadaAdelantado
-                              ? (isLight ? '#15803d' : '#4ade80')
-                              : (ce.moneda === 'BS' ? (isLight ? '#c2410c' : '#fb923c') : (isLight ? '#0369a1' : '#38bdf8')),
-                            fontWeight: 900, fontSize: '15px'
-                          }}>
-                            {pagadaAdelantado
-                              ? (ce.moneda === 'BS' ? `Bs. ${fmtBs(montoOrig)}` : `$${montoOrig.toFixed(2)} USD`)
-                              : (ce.moneda === 'BS' ? `Bs. ${fmtBs(ce.monto)}` : `$${ce.monto.toFixed(2)} USD`)}
-                          </div>
-                          <div style={{ fontSize: '10.5px', color: isLight ? '#64748b' : '#94a3b8' }}>
-                            {ce.moneda === 'BS'
-                              ? `≈ $${((pagadaAdelantado ? montoOrig : ce.monto) / tasaValida).toFixed(2)}`
-                              : `≈ Bs. ${fmtBs((pagadaAdelantado ? montoOrig : ce.monto) * tasaValida)}`}
-                          </div>
-                          <div style={{ fontSize: '10px', color: isLight ? '#64748b' : '#94a3b8', marginTop: '2px' }}>
-                            {pagadaAdelantado ? 'Saldada por adelantado' : (tieneAbono ? 'Saldo restante' : 'No incluido en saldo actual')}
-                          </div>
-                        </div>
-                      </div>
-
-                      {tieneAbono && (
-                        <div>
-                          <div style={{ height: '6px', backgroundColor: isLight ? '#e2e8f0' : 'rgba(255,255,255,0.08)', borderRadius: '999px', overflow: 'hidden', marginBottom: '4px' }}>
-                            <div style={{ width: `${pctAbono}%`, height: '100%', backgroundColor: '#10b981' }} />
-                          </div>
-                          <div style={{ fontSize: '11px', color: isLight ? '#475569' : '#94a3b8', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                            <span>Abonado por adelantado: <b style={{ color: isLight ? '#047857' : '#34d399' }}>{ce.moneda === 'BS' ? `Bs. ${fmtBs(abonado)}` : `$${abonado.toFixed(2)} USD`}</b> ({pctAbono}%)</span>
-                            <span>Monto original: {ce.moneda === 'BS' ? `Bs. ${fmtBs(montoOrig)}` : `$${montoOrig.toFixed(2)} USD`}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      {!pagadaAdelantado && ce.monto > 0.01 && (
-                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', paddingTop: '2px' }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModalTipoPago('condominio')
-                              setModalCuotaAdelanto({ cuotaId: ce.id, modo: 'total' })
-                              setModalOpen(true)
-                            }}
-                            className="domus-keep-white"
-                            style={{
-                              backgroundColor: isLight ? '#0284c7' : 'rgba(14, 165, 233, 0.22)',
-                              border: isLight ? '1px solid #0284c7' : '1px solid rgba(56, 189, 248, 0.45)',
-                              color: isLight ? '#ffffff' : '#7dd3fc',
-                              borderRadius: '10px',
-                              padding: '7px 14px',
-                              fontSize: '12px',
-                              fontWeight: 800,
-                              cursor: 'pointer'
-                            }}
-                          >
-                            💳 Pagar por adelantado
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModalTipoPago('condominio')
-                              setModalCuotaAdelanto({ cuotaId: ce.id, modo: 'abono' })
-                              setModalOpen(true)
-                            }}
-                            style={{
-                              backgroundColor: isLight ? '#f1f5f9' : 'rgba(255, 255, 255, 0.06)',
-                              border: isLight ? '1px solid #cbd5e1' : '1px solid rgba(255, 255, 255, 0.16)',
-                              color: isLight ? '#0f172a' : '#e2e8f0',
-                              borderRadius: '10px',
-                              padding: '7px 14px',
-                              fontSize: '12px',
-                              fontWeight: 800,
-                              cursor: 'pointer'
-                            }}
-                          >
-                            ➕ Abonar a cuota
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* ── ALERTA DE CUOTAS EXTRAORDINARIAS VIGENTES / EXIGIBLES (DESKTOP) ── */}
-          {cuotasExtraActivas.length > 0 && (
-            <div style={{
-              background: isLight
-                ? 'linear-gradient(135deg, #fefce8 0%, #ffffff 100%)'
-                : 'linear-gradient(135deg, rgba(234, 179, 8, 0.12) 0%, rgba(15, 23, 42, 0.92) 100%)',
-              border: isLight ? '1px solid #fde047' : '1px solid rgba(234, 179, 8, 0.35)',
-              borderRadius: '20px',
-              padding: '18px 24px',
-              marginBottom: '24px',
-              boxShadow: isLight ? '0 6px 20px rgba(202, 138, 4, 0.08)' : '0 8px 26px rgba(0, 0, 0, 0.45)'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <span style={{ fontSize: '20px' }}>✨</span>
-                  <div>
-                    <div style={{ color: isLight ? '#a16207' : '#facc15', fontSize: '13px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                      Cuotas Extraordinarias Vigentes ({cuotasExtraActivas.length})
-                    </div>
-                    <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '12px' }}>
-                      Cargos extraordinarios vigentes en tu estado de cuenta y sincronizados con el calendario.
-                    </div>
-                  </div>
-                </div>
-                <button
-                  onClick={() => {
-                    setModalTipoPago('condominio')
-                    setModalOpen(true)
-                  }}
-                  style={{
-                    backgroundColor: '#eab308',
-                    color: '#000',
-                    border: 'none',
-                    borderRadius: '10px',
-                    padding: '8px 16px',
-                    fontSize: '12px',
-                    fontWeight: 800,
-                    cursor: 'pointer'
-                  }}
-                >
-                  💳 Pagar Cuotas
-                </button>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' }}>
-                {cuotasExtraActivas.map(ce => {
-                  const vencida = ce.estadoVigencia ? ce.estadoVigencia === 'vencida' : Boolean(ce.fechaLimite && ce.fechaLimite < hoyLocalIso)
-                  return (
-                    <div key={ce.id} className="domus-cuota-item" style={{
-                      backgroundColor: isLight ? '#ffffff' : 'rgba(0,0,0,0.3)',
-                      border: `1px solid ${vencida ? 'rgba(239,68,68,0.35)' : (isLight ? '#fde68a' : 'rgba(255,255,255,0.08)')}`,
-                      borderRadius: '14px',
-                      padding: '12px 14px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: '12px'
-                    }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '3px' }}>
-                          <span style={{
-                            fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
-                            backgroundColor: isLight ? '#fef3c7' : 'rgba(234,179,8,0.2)',
-                            color: isLight ? '#92400e' : '#fde047'
-                          }}>Cuota Extraordinaria</span>
-                          <span style={{
-                            fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
-                            backgroundColor: vencida ? (isLight ? '#fee2e2' : 'rgba(239,68,68,0.2)') : (isLight ? '#dcfce7' : 'rgba(34,197,94,0.18)'),
-                            color: vencida ? (isLight ? '#b91c1c' : '#f87171') : (isLight ? '#15803d' : '#4ade80')
-                          }}>{vencida ? '⚠️ Vencida' : 'Vigente al cobro'}</span>
-                        </div>
-                        <div style={{ color: isLight ? '#0f172a' : '#fff', fontSize: '13.5px', fontWeight: 700 }}>{ce.label}</div>
-                        {ce.descripcion && (
-                          <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '11px', marginTop: '2px' }}>{ce.descripcion}</div>
-                        )}
-                        {(ce.fechaEmision || ce.fechaLimite) && (
-                          <div style={{ fontSize: '11px', color: vencida ? (isLight ? '#dc2626' : '#f87171') : (isLight ? '#64748b' : '#cbd5e1'), marginTop: '4px' }}>
-                            {ce.fechaEmision ? `Vigente desde: ${formatearFechaCortaEs(ce.fechaEmision)}` : ''}
-                            {ce.fechaEmision && ce.fechaLimite ? ' · ' : ''}
-                            {ce.fechaLimite ? `${vencida ? '⚠️ Vence:' : '📅 Límite:'} ${formatearFechaCortaEs(ce.fechaLimite)}` : ''}
-                          </div>
-                        )}
-                      </div>
-                      <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                        <div style={{ color: ce.moneda === 'BS' ? (isLight ? '#c2410c' : '#fb923c') : (isLight ? '#a16207' : '#facc15'), fontWeight: 900, fontSize: '15px' }}>
-                          {ce.moneda === 'BS' ? `Bs. ${fmtBs(ce.monto)}` : `$${ce.monto.toFixed(2)} USD`}
-                        </div>
-                        <div style={{ fontSize: '10.5px', color: isLight ? '#64748b' : '#94a3b8' }}>
-                          {ce.moneda === 'BS' ? `≈ $${(ce.monto / tasaValida).toFixed(2)}` : `≈ Bs. ${fmtBs(ce.monto * tasaValida)}`}
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* ── ALERTA DE CUOTA ESPECIAL POR GAS (DESKTOP) ─────────── */}
-          {deudaGas && deudaGas.tieneDeuda && (deudaGas.montoBs > 0 || deudaGas.montoUsd > 0) && (
-            <div style={{
-              background: deudaGas.esCuotaEspecial
-                ? 'linear-gradient(135deg, rgba(239, 68, 68, 0.16) 0%, rgba(249, 115, 22, 0.16) 100%)'
-                : 'linear-gradient(135deg, rgba(59, 130, 246, 0.14) 0%, rgba(37, 99, 235, 0.14) 100%)',
-              border: deudaGas.esCuotaEspecial ? '2px solid #ef4444' : '1px solid rgba(59, 130, 246, 0.4)',
-              borderRadius: '20px',
-              padding: '20px 24px',
-              marginBottom: '24px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              boxShadow: deudaGas.esCuotaEspecial ? '0 10px 30px rgba(239, 68, 68, 0.2)' : '0 10px 30px rgba(0, 0, 0, 0.4)',
-              gap: '20px'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flex: '1 1 280px', minWidth: 0 }}>
-                <div style={{
-                  width: '48px',
-                  height: '48px',
-                  borderRadius: '14px',
-                  backgroundColor: deudaGas.esCuotaEspecial ? 'rgba(239, 68, 68, 0.25)' : 'rgba(59, 130, 246, 0.25)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: '24px',
-                  flexShrink: 0
-                }}>
-                  {deudaGas.esCuotaEspecial ? '⚡' : '⛽'}
-                </div>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                    <span style={{
-                      fontWeight: 900,
-                      fontSize: '13px',
-                      color: deudaGas.esCuotaEspecial ? '#f87171' : '#93c5fd',
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.6px'
-                    }}>
-                      {deudaGas.esCuotaEspecial ? 'Cuota Especial por Gas Comunal' : 'Cuota de Gas Comunal'}
-                    </span>
-                    <span style={{
-                      fontSize: '11px',
-                      fontWeight: 800,
-                      backgroundColor: 'rgba(239, 68, 68, 0.25)',
-                      color: '#f87171',
-                      border: '1px solid rgba(239, 68, 68, 0.4)',
-                      padding: '2px 8px',
-                      borderRadius: '999px'
-                    }}>
-                      Pendiente por Pagar
-                    </span>
-                  </div>
-                  <div style={{ fontSize: '15px', fontWeight: 800, color: '#fff', marginBottom: '2px' }}>
-                    {deudaGas.campanaTitulo || 'Recarga y Mantenimiento del Tanque Central'}
-                  </div>
-                  <div style={{ fontSize: '12px', color: '#94a3b8' }}>
-                    Cuota comunitaria independiente del recibo ordinario de condominio. {deudaGas.fechaLimite ? `· Límite: ${deudaGas.fechaLimite}` : ''}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-                <div style={{ textAlign: 'right' }}>
-                  <div style={{ fontSize: '24px', fontWeight: 900, color: '#fff' }}>
-                    Bs. {fmtBs(deudaGas.montoBs)}
-                  </div>
-                  <div style={{ fontSize: '13px', color: 'var(--color-accent, #f97316)', fontWeight: 700 }}>
-                    ≈ ${deudaGas.montoUsd.toFixed(2)} USD
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                  <button
-                    onClick={() => navigate('/gas?tab=calendario')}
-                    style={{
-                      background: 'rgba(255, 255, 255, 0.08)',
-                      border: '1px solid rgba(255, 255, 255, 0.16)',
-                      color: '#fff',
-                      padding: '10px 16px',
-                      borderRadius: '12px',
-                      fontSize: '13px',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px'
-                    }}
-                  >
-                    <span>📅</span>
-                    <span>Calendario Gas</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setModalTipoPago('gas')
-                      setModalOpen(true)
-                    }}
-                    style={{
-                      background: 'var(--color-brand-gradient, linear-gradient(135deg, #fb923c 0%, #f97316 100%))',
-                      border: 'none',
-                      color: '#fff',
-                      padding: '10px 18px',
-                      borderRadius: '12px',
-                      fontSize: '13px',
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      boxShadow: 'var(--color-brand-shadow, 0 4px 14px rgba(249, 115, 22, 0.4))'
-                    }}
-                  >
-                    <span>💳</span>
-                    <span>Pagar Cuota de Gas</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ── CARTA DE SOLVENCIA DESKTOP (SOLO SI ESTÁ 100% SOLVENTE) ── */}
-          {estaSolvente && (
-            <div style={{
-              background: 'linear-gradient(135deg, rgba(22, 163, 74, 0.18) 0%, rgba(15, 23, 42, 0.95) 50%, rgba(34, 197, 94, 0.14) 100%)',
-              border: '2px solid rgba(34, 197, 94, 0.45)',
-              borderRadius: '24px',
-              padding: '22px 28px',
-              marginBottom: '24px',
-              boxShadow: '0 12px 36px rgba(0, 0, 0, 0.5), 0 0 28px rgba(34, 197, 94, 0.18)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '20px'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '18px', flex: '1 1 300px', minWidth: 0 }}>
-                <div style={{
-                  width: '56px',
-                  height: '56px',
-                  borderRadius: '18px',
-                  backgroundColor: 'rgba(34, 197, 94, 0.22)',
-                  border: '1.5px solid rgba(34, 197, 94, 0.5)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: '28px',
-                  boxShadow: '0 6px 20px rgba(34, 197, 94, 0.3)',
-                  flexShrink: 0
-                }}>
-                  📜
-                </div>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                    <h3 style={{ margin: 0, color: '#fff', fontSize: '18px', fontWeight: 900 }}>
-                      Carta de Solvencia de Condominio
-                    </h3>
-                    <span style={{
-                      backgroundColor: 'rgba(34, 197, 94, 0.25)',
-                      color: '#4ade80',
-                      border: '1px solid rgba(34, 197, 94, 0.45)',
-                      borderRadius: '999px',
-                      padding: '3px 12px',
-                      fontSize: '11px',
-                      fontWeight: 800
-                    }}>
-                      ✓ 100% Solvente al Día
-                    </span>
-                  </div>
-                  <p style={{ margin: '6px 0 0', color: '#cbd5e1', fontSize: '13px', lineHeight: 1.4, maxWidth: '640px' }}>
-                    Tu apartamento se encuentra completamente solvente (Condominio al día y Gas Comunal solventado). Puedes descargar o imprimir tu constancia oficial expedida por la Junta de Condominio.
-                  </p>
-                  <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: '11.5px', color: '#94a3b8' }}>
-                    <span>Apto: <strong style={{ color: '#fff' }}>{datosCartaSolvencia.residenteApto}</strong></span>
-                    <span>·</span>
-                    <span>Titular: <strong style={{ color: '#fff' }}>{datosCartaSolvencia.residenteNombre}</strong></span>
-                    <span>·</span>
-                    <span>Solvente hasta: <strong style={{ color: '#4ade80' }}>{datosCartaSolvencia.mesSolvente} {datosCartaSolvencia.anioSolvente}</strong></span>
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', flexShrink: 0 }}>
-                <button
-                  onClick={() => setModalSolvenciaOpen(true)}
-                  style={{
-                    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-                    border: '1px solid rgba(255, 255, 255, 0.16)',
-                    color: '#fff',
-                    borderRadius: '12px',
-                    padding: '12px 18px',
-                    fontSize: '13px',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    transition: 'all 0.2s'
-                  }}
-                >
-                  <span>👁️</span>
-                  <span>Ver Carta</span>
-                </button>
-
-                <button
-                  onClick={() => descargarSolvenciaPDF(datosCartaSolvencia)}
-                  style={{
-                    background: 'linear-gradient(135deg, #16a34a 0%, #22c55e 100%)',
-                    border: 'none',
-                    color: '#fff',
-                    borderRadius: '12px',
-                    padding: '12px 22px',
-                    fontSize: '13px',
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    boxShadow: '0 4px 18px rgba(34, 197, 94, 0.35)',
-                    transition: 'all 0.2s'
-                  }}
-                >
-                  <span>📥</span>
-                  <span>Descargar Carta (PDF)</span>
-                </button>
-              </div>
-            </div>
-          )}
-
           {/* Bento Grid Desktop (7 cols principal / 5 cols lateral) */}
           <div className="bento-desktop-grid">
 
@@ -2684,35 +2113,43 @@ export function Dashboard() {
                       </span>
                     ) : tieneDeudaTotal ? (
                       <span style={{
-                        backgroundColor: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                        backgroundColor: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                           ? 'rgba(249, 115, 22, 0.15)'
-                          : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
-                            ? 'rgba(236, 72, 153, 0.15)'
-                            : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)')),
-                        color: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                          : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                            ? 'rgba(234, 179, 8, 0.16)'
+                            : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                              ? 'rgba(236, 72, 153, 0.15)'
+                              : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)')),
+                        color: tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                           ? '#fb923c'
-                          : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
-                            ? '#f472b6'
-                            : (aplicaDiferencia ? '#38bdf8' : '#ef4444')),
+                          : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                            ? '#facc15'
+                            : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                              ? '#f472b6'
+                              : (aplicaDiferencia ? '#38bdf8' : '#ef4444')),
                         border: `1px solid ${
-                          tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                          tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                             ? 'rgba(249, 115, 22, 0.35)'
-                            : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
-                              ? 'rgba(236, 72, 153, 0.35)'
-                              : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.35)' : 'rgba(239, 68, 68, 0.3)'))
+                            : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                              ? 'rgba(234, 179, 8, 0.4)'
+                              : (tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                                ? 'rgba(236, 72, 153, 0.35)'
+                                : (aplicaDiferencia ? 'rgba(56, 189, 248, 0.35)' : 'rgba(239, 68, 68, 0.3)'))
                         }`,
                         padding: '5px 12px',
                         borderRadius: '999px',
                         fontSize: '12px',
                         fontWeight: 700
                       }}>
-                        {tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaLocales
+                        {tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaLocales
                           ? '⛽ Solo Cuota de Gas Pendiente'
-                          : tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaGas
+                          : tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas && !tieneDeudaLocales
+                          ? '✨ Solo Cuota Extraordinaria Pendiente'
+                          : tieneDeudaLocales && !tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
                           ? '🏬 Solo Deuda de Local Pendiente'
                           : aplicaDiferencia
                           ? '🔵 Diferencia Pendiente'
-                          : (tieneDeudaCondominio && tieneDeudaGas) || (tieneDeudaCondominio && tieneDeudaLocales) || (tieneDeudaGas && tieneDeudaLocales)
+                          : [tieneDeudaCondominio, tieneDeudaCuotaExtra, tieneDeudaGas, tieneDeudaLocales].filter(Boolean).length > 1
                           ? '🔴 No está al día · Deudas Pendientes'
                           : '🔴 No está al día · Deuda Pendiente'}
                       </span>
@@ -2744,7 +2181,7 @@ export function Dashboard() {
                   </span>
                 </div>
 
-                {/* ── DESGLOSE SINCRONIZADO: CONDOMINIO VS GAS (DESKTOP) ── */}
+                {/* ── DESGLOSE SINCRONIZADO: CONDOMINIO VS CUOTA EXTRAORDINARIA VS GAS (DESKTOP) ── */}
                 <div style={{
                   backgroundColor: 'rgba(255, 255, 255, 0.04)',
                   border: '1px solid rgba(255, 255, 255, 0.08)',
@@ -2765,14 +2202,14 @@ export function Dashboard() {
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 175px), 1fr))', gap: '14px' }}>
-                    {/* Tarjeta Condominio */}
+                    {/* Tarjeta Condominio Ordinario */}
                     <div style={{
                       backgroundColor: 'rgba(255, 255, 255, 0.03)',
                       border: '1px solid rgba(255, 255, 255, 0.06)',
                       borderRadius: '12px',
                       padding: '12px 14px'
                     }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', gap: '6px' }}>
                         <span style={{ color: '#93c5fd', fontSize: '12px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
                           <span>🏢</span> Condominio Ordinario
                         </span>
@@ -2788,6 +2225,29 @@ export function Dashboard() {
                       </div>
                     </div>
 
+                    {/* Tarjeta Cuota Extraordinaria */}
+                    <div style={{
+                      backgroundColor: tieneDeudaCuotaExtra ? 'rgba(234, 179, 8, 0.08)' : 'rgba(255, 255, 255, 0.03)',
+                      border: `1px solid ${tieneDeudaCuotaExtra ? 'rgba(234, 179, 8, 0.32)' : 'rgba(255, 255, 255, 0.06)'}`,
+                      borderRadius: '12px',
+                      padding: '12px 14px'
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', gap: '6px' }}>
+                        <span style={{ color: '#fde047', fontSize: '12px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <span>✨</span> Cuota Extraordinaria
+                        </span>
+                        <span style={{ fontSize: '10px', color: tieneDeudaCuotaExtra ? '#facc15' : (cuotasExtraProgramadas.length > 0 ? '#38bdf8' : '#22c55e'), fontWeight: 800 }}>
+                          {tieneDeudaCuotaExtra ? 'PENDIENTE' : (cuotasExtraProgramadas.length > 0 ? 'PROGRAMADA' : 'SOLVENTE')}
+                        </span>
+                      </div>
+                      <div style={{ color: tieneDeudaCuotaExtra ? '#fde047' : '#fff', fontSize: '17px', fontWeight: 900 }}>
+                        {ocultarSaldos ? '••••' : `Bs. ${fmtBs(deudaCuotaExtraBs)}`}
+                      </div>
+                      <div style={{ color: tieneDeudaCuotaExtra ? '#facc15' : '#94a3b8', fontSize: '11px', fontWeight: tieneDeudaCuotaExtra ? 700 : 500 }}>
+                        {ocultarSaldos ? '••••' : `≈ $${deudaCuotaExtraUsd.toFixed(2)} USD`}
+                      </div>
+                    </div>
+
                     {/* Tarjeta Gas */}
                     <div style={{
                       backgroundColor: 'rgba(249, 115, 22, 0.05)',
@@ -2795,7 +2255,7 @@ export function Dashboard() {
                       borderRadius: '12px',
                       padding: '12px 14px'
                     }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', gap: '6px' }}>
                         <span style={{ color: '#fed7aa', fontSize: '12px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
                           <span>⛽</span> Gas Comunal ({deudaGas?.campanaTitulo || 'Cuota'})
                         </span>
@@ -2845,7 +2305,7 @@ export function Dashboard() {
 
                   {/* Acciones de Pago Rápidas Desktop */}
                   {tieneDeudaTotal && (
-                    <div style={{ display: 'flex', gap: '10px', paddingTop: '10px', borderTop: '1px dashed rgba(255, 255, 255, 0.08)' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', paddingTop: '10px', borderTop: '1px dashed rgba(255, 255, 255, 0.08)' }}>
                       {tieneDeudaGas && (
                         <button
                           onClick={() => {
@@ -2853,7 +2313,7 @@ export function Dashboard() {
                             setModalOpen(true)
                           }}
                           style={{
-                            flex: 1,
+                            flex: '1 1 150px',
                             backgroundColor: 'rgba(249, 115, 22, 0.16)',
                             color: 'var(--color-accent, #f97316)',
                             border: '1px solid rgba(249, 115, 22, 0.35)',
@@ -2879,7 +2339,7 @@ export function Dashboard() {
                             setModalOpen(true)
                           }}
                           style={{
-                            flex: 1,
+                            flex: '1 1 170px',
                             backgroundColor: 'rgba(59, 130, 246, 0.16)',
                             color: '#60a5fa',
                             border: '1px solid rgba(59, 130, 246, 0.35)',
@@ -2898,13 +2358,39 @@ export function Dashboard() {
                           <span>Pagar Condominio</span>
                         </button>
                       )}
+                      {tieneDeudaCuotaExtra && (
+                        <button
+                          onClick={() => {
+                            setModalTipoPago('cuota_extraordinaria')
+                            setModalOpen(true)
+                          }}
+                          style={{
+                            flex: '1 1 180px',
+                            backgroundColor: 'rgba(234, 179, 8, 0.16)',
+                            color: '#facc15',
+                            border: '1px solid rgba(234, 179, 8, 0.4)',
+                            borderRadius: '10px',
+                            padding: '9px 12px',
+                            fontSize: '12px',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '6px'
+                          }}
+                        >
+                          <span>✨</span>
+                          <span>Pagar Cuota Extraordinaria</span>
+                        </button>
+                      )}
                       <button
                         onClick={() => {
                           setModalTipoPago('todos')
                           setModalOpen(true)
                         }}
                         style={{
-                          flex: 1.2,
+                          flex: '1.2 1 190px',
                           backgroundColor: 'var(--color-accent, #f97316)',
                           color: '#fff',
                           border: 'none',
@@ -3025,7 +2511,7 @@ export function Dashboard() {
                   <div style={{ minWidth: 0 }}>
                     <div style={{ color: '#7e8b9b', fontSize: '11px', fontWeight: 800, textTransform: 'uppercase' }}>EQUIVALENTE USD</div>
                     <div style={{ color: '#fff', fontSize: '15px', fontWeight: 800, marginTop: '2px', overflowWrap: 'anywhere' }}>
-                      ${deudaUsd.toFixed(2)}
+                      {ocultarSaldos ? '••••' : `$${deudaTotalConsolidadaUsd.toFixed(2)}`}
                     </div>
                   </div>
 
@@ -3039,7 +2525,13 @@ export function Dashboard() {
 
                 {/* Botón de Pago directo */}
                 <button
-                  onClick={() => setModalOpen(true)}
+                  onClick={() => {
+                    const soloExtra = tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas
+                    const soloGas = tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra
+                    const soloCond = tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                    setModalTipoPago(soloExtra ? 'cuota_extraordinaria' : soloGas ? 'gas' : soloCond ? 'condominio' : 'todos')
+                    setModalOpen(true)
+                  }}
                   style={{
                     width: '100%',
                     background: 'var(--color-brand-gradient, linear-gradient(135deg, #fb923c 0%, #ea580c 100%))',
@@ -3062,9 +2554,656 @@ export function Dashboard() {
                     <line x1="12" y1="5" x2="12" y2="19"/>
                     <line x1="5" y1="12" x2="19" y2="12"/>
                   </svg>
-                  <span>Reportar Pago de Condominio</span>
+                  <span>
+                    {tieneDeudaCuotaExtra && !tieneDeudaCondominio && !tieneDeudaGas
+                      ? 'Reportar Pago de Cuota Extraordinaria'
+                      : tieneDeudaGas && !tieneDeudaCondominio && !tieneDeudaCuotaExtra
+                        ? 'Reportar Pago de Gas'
+                        : tieneDeudaCondominio && !tieneDeudaCuotaExtra && !tieneDeudaGas
+                          ? 'Reportar Pago de Condominio'
+                          : 'Reportar Pago'}
+                  </span>
                 </button>
               </div>
+
+              {/* ALERTA DE MORA / RECIBO DESKTOP (Si aplica y tiene deuda real exigible) */}
+              {moraRecord && tieneDeudaReal && (() => {
+                const tasaCfg = getTasaConfig(moraRecord.tasa_riesgo)
+                const esDiferencia = aplicaDiferencia
+                const esSoloExtraVigente = soloCuotasExtraActivas && !tieneCuotaExtraVencida && !esDiferencia
+                const esSoloExtraVencida = soloCuotasExtraActivas && tieneCuotaExtraVencida && !esDiferencia
+                const nombresExtraTexto = cuotasExtraActivas.map(c => c.label).join(', ')
+                const conceptoGeneralMora = tieneDeudaAnterior && cuotasExtraActivas.length > 0
+                  ? 'deuda anterior y Cuota(s) Extraordinaria(s) por un total de'
+                  : tieneDeudaAnterior
+                  ? 'deuda anterior acumulada de'
+                  : cuotasExtraActivas.length > 0 && tieneRecibosMora
+                  ? 'recibo(s) pendiente(s) y Cuota(s) Extraordinaria(s) por un total de'
+                  : 'recibos pendientes acumulados de'
+                const accentDesktop = esDiferencia
+                  ? '#38bdf8'
+                  : esSoloExtraVigente
+                  ? '#eab308'
+                  : (moraRecord.tasa_riesgo === 'azul' ? '#ef4444' : tasaCfg.color)
+                return (
+                <div style={{
+                  background: esDiferencia
+                    ? 'linear-gradient(135deg, rgba(14, 165, 233, 0.16) 0%, rgba(3, 105, 161, 0.16) 100%)'
+                    : esSoloExtraVigente
+                    ? 'linear-gradient(135deg, rgba(234, 179, 8, 0.14) 0%, rgba(202, 138, 4, 0.08) 100%)'
+                    : 'linear-gradient(135deg, rgba(239, 68, 68, 0.12) 0%, rgba(185, 28, 28, 0.12) 100%)',
+                  border: `2px solid ${accentDesktop}`,
+                  borderRadius: '20px',
+                  padding: '18px 24px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '14px',
+                  boxShadow: `0 8px 30px rgba(0, 0, 0, 0.5), 0 0 16px ${accentDesktop}35`
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: '1 1 280px', minWidth: 0 }}>
+                    <span style={{ fontSize: '32px', flexShrink: 0 }}>{esDiferencia ? '💳' : esSoloExtraVigente ? '✨' : (moraRecord.tasa_riesgo === 'azul' ? '🔴' : '⚠️')}</span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span style={{ fontWeight: 800, fontSize: '16px', color: '#fff' }}>
+                          {esDiferencia
+                            ? `Tu Apartamento (${moraRecord.apartamento_numero}) tiene un saldo pendiente en su último recibo`
+                            : esSoloExtraVigente
+                            ? `Tu Apartamento (${moraRecord.apartamento_numero}) · Cuota Extraordinaria Vigente`
+                            : esSoloExtraVencida
+                            ? `Tu Apartamento (${moraRecord.apartamento_numero}) · Cuota Extraordinaria Vencida`
+                            : moraRecord.tasa_riesgo === 'azul'
+                            ? `Tu Apartamento (${moraRecord.apartamento_numero}) no está al día · Recibo del Mes al Cobro`
+                            : `Tu Apartamento (${moraRecord.apartamento_numero}) no está al día · En Lista de Mora`}
+                        </span>
+                        <span style={{
+                          fontSize: '11px', fontWeight: 800,
+                          color: accentDesktop,
+                          background: esDiferencia ? 'rgba(56, 189, 248, 0.15)' : esSoloExtraVigente ? 'rgba(234, 179, 8, 0.16)' : (moraRecord.tasa_riesgo === 'azul' ? 'rgba(239, 68, 68, 0.15)' : tasaCfg.bg),
+                          border: `1px solid ${accentDesktop}55`,
+                          padding: '2px 8px', borderRadius: '999px'
+                        }}>
+                          {esDiferencia
+                            ? '🔵 Diferencia Pendiente'
+                            : esSoloExtraVigente
+                            ? '✨ Cuota Extraordinaria'
+                            : esSoloExtraVencida
+                            ? '⚠️ Cuota Extraordinaria Vencida'
+                            : (moraRecord.tasa_riesgo === 'azul' ? '🔴 No está al día' : tasaCfg.badgeText)}
+                        </span>
+                      </div>
+                      <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#cbd5e1' }}>
+                        {esDiferencia ? (
+                          tieneSaldoAFavor ? (
+                            <>
+                              Tienes saldo a favor aplicado. Te queda por pagar una diferencia de: <strong style={{ color: '#38bdf8' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Reporta tu pago para mantener tu solvencia al 100%.
+                            </>
+                          ) : (
+                            <>
+                              Le queda por pagar la diferencia de su último recibo: <strong style={{ color: '#38bdf8' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Reporta tu pago para mantener tu solvencia al 100%.
+                            </>
+                          )
+                        ) : esSoloExtraVigente ? (
+                          <>
+                            Tienes una <strong>Cuota Extraordinaria</strong> vigente al cobro ({nombresExtraTexto}) por{' '}
+                            <strong style={{ color: '#facc15' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Cancélala dentro de su plazo para conservar tu solvencia.
+                          </>
+                        ) : esSoloExtraVencida ? (
+                          <>
+                            Presentas una <strong>Cuota Extraordinaria</strong> vencida ({nombresExtraTexto}) por{' '}
+                            <strong style={{ color: '#f87171' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Regulariza tu saldo para recuperar tu solvencia.
+                          </>
+                        ) : moraRecord.tasa_riesgo === 'azul' ? (
+                          <>
+                            Tu apartamento no está al día. Tienes el recibo del mes emitido (&lt;1 mes) con un monto de{' '}
+                            <strong style={{ color: '#f87171' }}>${deudaUsd.toFixed(2)} USD</strong>. Cancela dentro del plazo para regularizar tu solvencia comunitaria.
+                          </>
+                        ) : (
+                          <>
+                            Tu apartamento no está al día. Presentas <strong>{moraRecord.meses_deuda} meses de atraso</strong> con {conceptoGeneralMora}{' '}
+                            <strong style={{ color: 'var(--color-accent, #f97316)' }}>${deudaUsd.toFixed(2)} USD (Bs. {fmtBs(deudaBs)})</strong>. Regulariza tu saldo para evitar recargos legales.
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '10px' }}>
+                    <button
+                      onClick={() => navigate('/recibos?filtro=pendientes')}
+                      style={{
+                        background: 'rgba(255, 255, 255, 0.08)',
+                        border: '1px solid rgba(255, 255, 255, 0.16)',
+                        color: '#fff',
+                        padding: '9px 16px',
+                        borderRadius: '10px',
+                        fontSize: '13px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {esDiferencia ? 'Ver detalle' : 'Ver mora'}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setModalTipoPago(esSoloExtraVigente || esSoloExtraVencida ? 'cuota_extraordinaria' : 'condominio')
+                        setModalOpen(true)
+                      }}
+                      style={{
+                        background: 'var(--color-brand-gradient, linear-gradient(135deg, #fb923c 0%, #f97316 100%))',
+                        border: 'none',
+                        color: '#fff',
+                        padding: '9px 18px',
+                        borderRadius: '10px',
+                        fontSize: '13px',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        boxShadow: 'var(--color-brand-shadow, 0 2px 12px rgba(249, 115, 22, 0.4))'
+                      }}
+                    >
+                      Reportar Pago
+                    </button>
+                  </div>
+                </div>
+                )
+              })()}
+
+              {/* ── PRÓXIMOS CARGOS / CUOTAS EXTRAORDINARIAS PROGRAMADAS (DESKTOP) ── */}
+              {cuotasExtraProgramadas.length > 0 && (
+                <div style={{
+                  background: isLight
+                    ? 'linear-gradient(135deg, #eff6ff 0%, #ffffff 100%)'
+                    : 'linear-gradient(135deg, rgba(14, 165, 233, 0.12) 0%, rgba(15, 23, 42, 0.94) 100%)',
+                  border: isLight ? '1px solid #bae6fd' : '1px solid rgba(56, 189, 248, 0.35)',
+                  borderRadius: '20px',
+                  padding: '18px 24px',
+                  boxShadow: isLight ? '0 6px 20px rgba(14, 165, 233, 0.08)' : '0 8px 26px rgba(0, 0, 0, 0.45)'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <span style={{ fontSize: '20px' }}>🗓️</span>
+                      <div>
+                        <div style={{ color: isLight ? '#0369a1' : '#38bdf8', fontSize: '13px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                          Próximo Cargo · Cuota Extraordinaria Programada ({cuotasExtraProgramadas.length})
+                        </div>
+                        <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '12px' }}>
+                          Este cargo aún no se suma a tu deuda actual ni afecta tu solvencia. Entrará en vigencia a partir de la fecha indicada por la administración.
+                        </div>
+                      </div>
+                    </div>
+                    <span style={{
+                      backgroundColor: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.16)',
+                      color: isLight ? '#0369a1' : '#7dd3fc',
+                      border: isLight ? '1px solid #7dd3fc' : '1px solid rgba(56, 189, 248, 0.35)',
+                      borderRadius: '999px',
+                      padding: '5px 12px',
+                      fontSize: '11px',
+                      fontWeight: 800
+                    }}>
+                      Programado · No exigible aún
+                    </span>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '10px' }}>
+                    {cuotasExtraProgramadas.map(ce => {
+                      const pagadaAdelantado = ce.estado === 'pagado' && Boolean(ce.pagadoPorAdelantado)
+                      const abonado = Number(ce.abonado || 0)
+                      const montoOrig = Number(ce.montoOriginal || ce.monto || abonado)
+                      const tieneAbono = !pagadaAdelantado && abonado > 0.01
+                      const pctAbono = montoOrig > 0 ? Math.min(100, Math.round((abonado / montoOrig) * 100)) : 0
+                      return (
+                        <div key={ce.id} className="domus-cuota-item" style={{
+                          backgroundColor: isLight ? '#f8fafc' : 'rgba(0,0,0,0.28)',
+                          border: pagadaAdelantado
+                            ? (isLight ? '1px solid #86efac' : '1px solid rgba(34, 197, 94, 0.35)')
+                            : (isLight ? '1px solid #cbd5e1' : '1px solid rgba(56,189,248,0.2)'),
+                          borderRadius: '14px',
+                          padding: '14px 16px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '10px'
+                        }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                                <span style={{
+                                  fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
+                                  backgroundColor: isLight ? '#e0f2fe' : 'rgba(56, 189, 248, 0.18)',
+                                  color: isLight ? '#0369a1' : '#7dd3fc'
+                                }}>Cuota Extraordinaria</span>
+                                {pagadaAdelantado && (
+                                  <span style={{
+                                    fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
+                                    backgroundColor: isLight ? '#dcfce7' : 'rgba(34, 197, 94, 0.18)',
+                                    color: isLight ? '#15803d' : '#4ade80'
+                                  }}>✅ Pagada por adelantado</span>
+                                )}
+                                {tieneAbono && (
+                                  <span style={{
+                                    fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
+                                    backgroundColor: isLight ? '#fef3c7' : 'rgba(245, 158, 11, 0.18)',
+                                    color: isLight ? '#b45309' : '#fbbf24'
+                                  }}>🌗 Abonada parcialmente</span>
+                                )}
+                              </div>
+                              <div style={{ color: isLight ? '#0f172a' : '#fff', fontSize: '13.5px', fontWeight: 700 }}>{ce.label}</div>
+                              {ce.descripcion && (
+                                <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '11.5px', marginTop: '3px', lineHeight: 1.4 }}>{ce.descripcion}</div>
+                              )}
+                              <div style={{ fontSize: '11px', color: pagadaAdelantado ? (isLight ? '#15803d' : '#4ade80') : (isLight ? '#0369a1' : '#38bdf8'), fontWeight: 700, marginTop: '5px' }}>
+                                {pagadaAdelantado
+                                  ? `Liquidada al 100% · No generará deuda el ${formatearFechaCortaEs(ce.fechaEmision)}`
+                                  : `📅 Cobro a partir del ${formatearFechaCortaEs(ce.fechaEmision)}${ce.fechaLimite ? ` · Fecha límite: ${formatearFechaCortaEs(ce.fechaLimite)}` : ''}`}
+                              </div>
+                            </div>
+                            <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                              <div style={{
+                                color: pagadaAdelantado
+                                  ? (isLight ? '#15803d' : '#4ade80')
+                                  : (ce.moneda === 'BS' ? (isLight ? '#c2410c' : '#fb923c') : (isLight ? '#0369a1' : '#38bdf8')),
+                                fontWeight: 900, fontSize: '15px'
+                              }}>
+                                {pagadaAdelantado
+                                  ? (ce.moneda === 'BS' ? `Bs. ${fmtBs(montoOrig)}` : `$${montoOrig.toFixed(2)} USD`)
+                                  : (ce.moneda === 'BS' ? `Bs. ${fmtBs(ce.monto)}` : `$${ce.monto.toFixed(2)} USD`)}
+                              </div>
+                              <div style={{ fontSize: '10.5px', color: isLight ? '#64748b' : '#94a3b8' }}>
+                                {ce.moneda === 'BS'
+                                  ? `≈ $${((pagadaAdelantado ? montoOrig : ce.monto) / tasaValida).toFixed(2)}`
+                                  : `≈ Bs. ${fmtBs((pagadaAdelantado ? montoOrig : ce.monto) * tasaValida)}`}
+                              </div>
+                              <div style={{ fontSize: '10px', color: isLight ? '#64748b' : '#94a3b8', marginTop: '2px' }}>
+                                {pagadaAdelantado ? 'Saldada por adelantado' : (tieneAbono ? 'Saldo restante' : 'No incluido en saldo actual')}
+                              </div>
+                            </div>
+                          </div>
+
+                          {tieneAbono && (
+                            <div>
+                              <div style={{ height: '6px', backgroundColor: isLight ? '#e2e8f0' : 'rgba(255,255,255,0.08)', borderRadius: '999px', overflow: 'hidden', marginBottom: '4px' }}>
+                                <div style={{ width: `${pctAbono}%`, height: '100%', backgroundColor: '#10b981' }} />
+                              </div>
+                              <div style={{ fontSize: '11px', color: isLight ? '#475569' : '#94a3b8', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                                <span>Abonado por adelantado: <b style={{ color: isLight ? '#047857' : '#34d399' }}>{ce.moneda === 'BS' ? `Bs. ${fmtBs(abonado)}` : `$${abonado.toFixed(2)} USD`}</b> ({pctAbono}%)</span>
+                                <span>Monto original: {ce.moneda === 'BS' ? `Bs. ${fmtBs(montoOrig)}` : `$${montoOrig.toFixed(2)} USD`}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {!pagadaAdelantado && ce.monto > 0.01 && (
+                            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', paddingTop: '2px' }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setModalTipoPago('cuota_extraordinaria')
+                                  setModalCuotaAdelanto({ cuotaId: ce.id, modo: 'total' })
+                                  setModalOpen(true)
+                                }}
+                                className="domus-keep-white"
+                                style={{
+                                  backgroundColor: isLight ? '#0284c7' : 'rgba(14, 165, 233, 0.22)',
+                                  border: isLight ? '1px solid #0284c7' : '1px solid rgba(56, 189, 248, 0.45)',
+                                  color: isLight ? '#ffffff' : '#7dd3fc',
+                                  borderRadius: '10px',
+                                  padding: '7px 14px',
+                                  fontSize: '12px',
+                                  fontWeight: 800,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                💳 Pagar por adelantado
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setModalTipoPago('cuota_extraordinaria')
+                                  setModalCuotaAdelanto({ cuotaId: ce.id, modo: 'abono' })
+                                  setModalOpen(true)
+                                }}
+                                style={{
+                                  backgroundColor: isLight ? '#f1f5f9' : 'rgba(255, 255, 255, 0.06)',
+                                  border: isLight ? '1px solid #cbd5e1' : '1px solid rgba(255, 255, 255, 0.16)',
+                                  color: isLight ? '#0f172a' : '#e2e8f0',
+                                  borderRadius: '10px',
+                                  padding: '7px 14px',
+                                  fontSize: '12px',
+                                  fontWeight: 800,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                ➕ Abonar a cuota
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* ── ALERTA DE CUOTAS EXTRAORDINARIAS VIGENTES / EXIGIBLES (DESKTOP) ── */}
+              {cuotasExtraActivas.length > 0 && (
+                <div style={{
+                  background: isLight
+                    ? 'linear-gradient(135deg, #fefce8 0%, #ffffff 100%)'
+                    : 'linear-gradient(135deg, rgba(234, 179, 8, 0.12) 0%, rgba(15, 23, 42, 0.92) 100%)',
+                  border: isLight ? '1px solid #fde047' : '1px solid rgba(234, 179, 8, 0.35)',
+                  borderRadius: '20px',
+                  padding: '18px 24px',
+                  boxShadow: isLight ? '0 6px 20px rgba(202, 138, 4, 0.08)' : '0 8px 26px rgba(0, 0, 0, 0.45)'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <span style={{ fontSize: '20px' }}>✨</span>
+                      <div>
+                        <div style={{ color: isLight ? '#a16207' : '#facc15', fontSize: '13px', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                          Cuotas Extraordinarias Vigentes ({cuotasExtraActivas.length})
+                        </div>
+                        <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '12px' }}>
+                          Cargos extraordinarios vigentes en tu estado de cuenta y sincronizados con el calendario.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setModalTipoPago('cuota_extraordinaria')
+                        setModalOpen(true)
+                      }}
+                      style={{
+                        backgroundColor: '#eab308',
+                        color: '#000',
+                        border: 'none',
+                        borderRadius: '10px',
+                        padding: '8px 16px',
+                        fontSize: '12px',
+                        fontWeight: 800,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      💳 Pagar Cuotas
+                    </button>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: '10px' }}>
+                    {cuotasExtraActivas.map(ce => {
+                      const vencida = ce.estadoVigencia ? ce.estadoVigencia === 'vencida' : Boolean(ce.fechaLimite && ce.fechaLimite < hoyLocalIso)
+                      return (
+                        <div key={ce.id} className="domus-cuota-item" style={{
+                          backgroundColor: isLight ? '#ffffff' : 'rgba(0,0,0,0.3)',
+                          border: `1px solid ${vencida ? 'rgba(239,68,68,0.35)' : (isLight ? '#fde68a' : 'rgba(255,255,255,0.08)')}`,
+                          borderRadius: '14px',
+                          padding: '12px 14px',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '12px'
+                        }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '3px' }}>
+                              <span style={{
+                                fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
+                                backgroundColor: isLight ? '#fef3c7' : 'rgba(234,179,8,0.2)',
+                                color: isLight ? '#92400e' : '#fde047'
+                              }}>Cuota Extraordinaria</span>
+                              <span style={{
+                                fontSize: '10px', fontWeight: 800, padding: '2px 7px', borderRadius: '5px',
+                                backgroundColor: vencida ? (isLight ? '#fee2e2' : 'rgba(239,68,68,0.2)') : (isLight ? '#dcfce7' : 'rgba(34,197,94,0.18)'),
+                                color: vencida ? (isLight ? '#b91c1c' : '#f87171') : (isLight ? '#15803d' : '#4ade80')
+                              }}>{vencida ? '⚠️ Vencida' : 'Vigente al cobro'}</span>
+                            </div>
+                            <div style={{ color: isLight ? '#0f172a' : '#fff', fontSize: '13.5px', fontWeight: 700 }}>{ce.label}</div>
+                            {ce.descripcion && (
+                              <div style={{ color: isLight ? '#475569' : '#94a3b8', fontSize: '11px', marginTop: '2px' }}>{ce.descripcion}</div>
+                            )}
+                            {(ce.fechaEmision || ce.fechaLimite) && (
+                              <div style={{ fontSize: '11px', color: vencida ? (isLight ? '#dc2626' : '#f87171') : (isLight ? '#64748b' : '#cbd5e1'), marginTop: '4px' }}>
+                                {ce.fechaEmision ? `Vigente desde: ${formatearFechaCortaEs(ce.fechaEmision)}` : ''}
+                                {ce.fechaEmision && ce.fechaLimite ? ' · ' : ''}
+                                {ce.fechaLimite ? `${vencida ? '⚠️ Vence:' : '📅 Límite:'} ${formatearFechaCortaEs(ce.fechaLimite)}` : ''}
+                              </div>
+                            )}
+                          </div>
+                          <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                            <div style={{ color: ce.moneda === 'BS' ? (isLight ? '#c2410c' : '#fb923c') : (isLight ? '#a16207' : '#facc15'), fontWeight: 900, fontSize: '15px' }}>
+                              {ce.moneda === 'BS' ? `Bs. ${fmtBs(ce.monto)}` : `$${ce.monto.toFixed(2)} USD`}
+                            </div>
+                            <div style={{ fontSize: '10.5px', color: isLight ? '#64748b' : '#94a3b8' }}>
+                              {ce.moneda === 'BS' ? `≈ $${(ce.monto / tasaValida).toFixed(2)}` : `≈ Bs. ${fmtBs(ce.monto * tasaValida)}`}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* ── ALERTA DE CUOTA ESPECIAL POR GAS (DESKTOP) ─────────── */}
+              {deudaGas && deudaGas.tieneDeuda && (deudaGas.montoBs > 0 || deudaGas.montoUsd > 0) && (
+                <div style={{
+                  background: deudaGas.esCuotaEspecial
+                    ? 'linear-gradient(135deg, rgba(239, 68, 68, 0.16) 0%, rgba(249, 115, 22, 0.16) 100%)'
+                    : 'linear-gradient(135deg, rgba(59, 130, 246, 0.14) 0%, rgba(37, 99, 235, 0.14) 100%)',
+                  border: deudaGas.esCuotaEspecial ? '2px solid #ef4444' : '1px solid rgba(59, 130, 246, 0.4)',
+                  borderRadius: '20px',
+                  padding: '20px 24px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  boxShadow: deudaGas.esCuotaEspecial ? '0 10px 30px rgba(239, 68, 68, 0.2)' : '0 10px 30px rgba(0, 0, 0, 0.4)',
+                  gap: '20px'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flex: '1 1 280px', minWidth: 0 }}>
+                    <div style={{
+                      width: '48px',
+                      height: '48px',
+                      borderRadius: '14px',
+                      backgroundColor: deudaGas.esCuotaEspecial ? 'rgba(239, 68, 68, 0.25)' : 'rgba(59, 130, 246, 0.25)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '24px',
+                      flexShrink: 0
+                    }}>
+                      {deudaGas.esCuotaEspecial ? '⚡' : '⛽'}
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                        <span style={{
+                          fontWeight: 900,
+                          fontSize: '13px',
+                          color: deudaGas.esCuotaEspecial ? '#f87171' : '#93c5fd',
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.6px'
+                        }}>
+                          {deudaGas.esCuotaEspecial ? 'Cuota Especial por Gas Comunal' : 'Cuota de Gas Comunal'}
+                        </span>
+                        <span style={{
+                          fontSize: '11px',
+                          fontWeight: 800,
+                          backgroundColor: 'rgba(239, 68, 68, 0.25)',
+                          color: '#f87171',
+                          border: '1px solid rgba(239, 68, 68, 0.4)',
+                          padding: '2px 8px',
+                          borderRadius: '999px'
+                        }}>
+                          Pendiente por Pagar
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '15px', fontWeight: 800, color: '#fff', marginBottom: '2px' }}>
+                        {deudaGas.campanaTitulo || 'Recarga y Mantenimiento del Tanque Central'}
+                      </div>
+                      <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+                        Cuota comunitaria independiente del recibo ordinario de condominio. {deudaGas.fechaLimite ? `· Límite: ${deudaGas.fechaLimite}` : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+                    <div style={{ textAlign: 'right' }}>
+                      <div style={{ fontSize: '24px', fontWeight: 900, color: '#fff' }}>
+                        Bs. {fmtBs(deudaGas.montoBs)}
+                      </div>
+                      <div style={{ fontSize: '13px', color: 'var(--color-accent, #f97316)', fontWeight: 700 }}>
+                        ≈ ${deudaGas.montoUsd.toFixed(2)} USD
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                      <button
+                        onClick={() => navigate('/gas?tab=calendario')}
+                        style={{
+                          background: 'rgba(255, 255, 255, 0.08)',
+                          border: '1px solid rgba(255, 255, 255, 0.16)',
+                          color: '#fff',
+                          padding: '10px 16px',
+                          borderRadius: '12px',
+                          fontSize: '13px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <span>📅</span>
+                        <span>Calendario Gas</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setModalTipoPago('gas')
+                          setModalOpen(true)
+                        }}
+                        style={{
+                          background: 'var(--color-brand-gradient, linear-gradient(135deg, #fb923c 0%, #f97316 100%))',
+                          border: 'none',
+                          color: '#fff',
+                          padding: '10px 18px',
+                          borderRadius: '12px',
+                          fontSize: '13px',
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          boxShadow: 'var(--color-brand-shadow, 0 4px 14px rgba(249, 115, 22, 0.4))'
+                        }}
+                      >
+                        <span>💳</span>
+                        <span>Pagar Cuota de Gas</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ── CARTA DE SOLVENCIA DESKTOP (SOLO SI ESTÁ 100% SOLVENTE) ── */}
+              {estaSolvente && (
+                <div style={{
+                  background: 'linear-gradient(135deg, rgba(22, 163, 74, 0.18) 0%, rgba(15, 23, 42, 0.95) 50%, rgba(34, 197, 94, 0.14) 100%)',
+                  border: '2px solid rgba(34, 197, 94, 0.45)',
+                  borderRadius: '24px',
+                  padding: '22px 28px',
+                  boxShadow: '0 12px 36px rgba(0, 0, 0, 0.5), 0 0 28px rgba(34, 197, 94, 0.18)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '20px'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '18px', flex: '1 1 300px', minWidth: 0 }}>
+                    <div style={{
+                      width: '56px',
+                      height: '56px',
+                      borderRadius: '18px',
+                      backgroundColor: 'rgba(34, 197, 94, 0.22)',
+                      border: '1.5px solid rgba(34, 197, 94, 0.5)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '28px',
+                      boxShadow: '0 6px 20px rgba(34, 197, 94, 0.3)',
+                      flexShrink: 0
+                    }}>
+                      📜
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <h3 style={{ margin: 0, color: '#fff', fontSize: '18px', fontWeight: 900 }}>
+                          Carta de Solvencia de Condominio
+                        </h3>
+                        <span style={{
+                          backgroundColor: 'rgba(34, 197, 94, 0.25)',
+                          color: '#4ade80',
+                          border: '1px solid rgba(34, 197, 94, 0.45)',
+                          borderRadius: '999px',
+                          padding: '3px 12px',
+                          fontSize: '11px',
+                          fontWeight: 800
+                        }}>
+                          ✓ 100% Solvente al Día
+                        </span>
+                      </div>
+                      <p style={{ margin: '6px 0 0', color: '#cbd5e1', fontSize: '13px', lineHeight: 1.4, maxWidth: '640px' }}>
+                        Tu apartamento se encuentra completamente solvente (Condominio al día y Gas Comunal solventado). Puedes descargar o imprimir tu constancia oficial expedida por la Junta de Condominio.
+                      </p>
+                      <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '6px 14px', fontSize: '11.5px', color: '#94a3b8' }}>
+                        <span>Apto: <strong style={{ color: '#fff' }}>{datosCartaSolvencia.residenteApto}</strong></span>
+                        <span>·</span>
+                        <span>Titular: <strong style={{ color: '#fff' }}>{datosCartaSolvencia.residenteNombre}</strong></span>
+                        <span>·</span>
+                        <span>Solvente hasta: <strong style={{ color: '#4ade80' }}>{datosCartaSolvencia.mesSolvente} {datosCartaSolvencia.anioSolvente}</strong></span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', flexShrink: 0 }}>
+                    <button
+                      onClick={() => setModalSolvenciaOpen(true)}
+                      style={{
+                        backgroundColor: 'rgba(255, 255, 255, 0.08)',
+                        border: '1px solid rgba(255, 255, 255, 0.16)',
+                        color: '#fff',
+                        borderRadius: '12px',
+                        padding: '12px 18px',
+                        fontSize: '13px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        transition: 'all 0.2s'
+                      }}
+                    >
+                      <span>👁️</span>
+                      <span>Ver Carta</span>
+                    </button>
+
+                    <button
+                      onClick={() => descargarSolvenciaPDF(datosCartaSolvencia)}
+                      style={{
+                        background: 'linear-gradient(135deg, #16a34a 0%, #22c55e 100%)',
+                        border: 'none',
+                        color: '#fff',
+                        borderRadius: '12px',
+                        padding: '12px 22px',
+                        fontSize: '13px',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        boxShadow: '0 4px 18px rgba(34, 197, 94, 0.35)',
+                        transition: 'all 0.2s'
+                      }}
+                    >
+                      <span>📥</span>
+                      <span>Descargar Carta (PDF)</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <DashboardPagosRecientesCard
                 pagosRecientes={pagosRecientes}

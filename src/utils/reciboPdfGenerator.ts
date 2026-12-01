@@ -128,9 +128,15 @@ export async function generarPDFRecibo(
   const subtotalBs   = totalGastosNetosBs  * alicuota
   const fondoUsd     = subtotalUsd * (fondoReservaPct / 100)
   const fondoBs      = subtotalBs  * (fondoReservaPct / 100)
+  const tasaPdf      = Number(config.tasa_bcv_actual || 0)
+  const getCargoMontoBs = (c: ReciboCargoData) => {
+    const mbs = Number(c.monto_bs) || 0
+    if (mbs > 0) return mbs
+    return tasaPdf > 0 ? Number(((Number(c.monto_usd) || 0) * tasaPdf).toFixed(2)) : 0
+  }
   const cargosApto   = apto.id ? cargos.filter(c => c.apartamento_id === apto.id) : cargos
-  const cargosUsd    = cargosApto.reduce((s, c) => s + (c.monto_usd || 0), 0)
-  const cargosBs     = cargosApto.reduce((s, c) => s + (c.monto_bs || 0), 0)
+  const cargosUsd    = cargosApto.reduce((s, c) => s + (Number(c.monto_usd) || 0), 0)
+  const cargosBs     = cargosApto.reduce((s, c) => s + getCargoMontoBs(c), 0)
   const totalUsd     = subtotalUsd + fondoUsd + cargosUsd
   const totalBs      = subtotalBs  + fondoBs  + cargosBs
 
@@ -284,7 +290,7 @@ export async function generarPDFRecibo(
       const esNoSolvente = c.descripcion?.toUpperCase().includes('NO SOLVENTE') || c.tipo === 'donacion_espacio_exclusivo'
       subTotalesBody.push([
         esNoSolvente ? `🔴 DEUDA LOCAL: ${c.descripcion}` : `CARGO: ${TIPO_CARGO_LABELS[c.tipo] || c.tipo} — ${c.descripcion}`,
-        `${fmtBs(c.monto_bs || 0)} Bs`,
+        `${fmtBs(getCargoMontoBs(c))} Bs`,
         `$ ${fmtUsd(c.monto_usd)}`
       ])
     })

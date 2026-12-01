@@ -20,6 +20,7 @@ import { EnviarExpedienteEmailModal } from '../../components/EnviarExpedienteEma
 import { EnviarSolvenciaEmailModal } from '../../components/EnviarSolvenciaEmailModal'
 import { DatosCartaSolvencia, normalizarCedula, obtenerMesActualEs } from '../../../utils/solvenciaPdfGenerator'
 import { parsePagoMeta, stripPagoMeta } from '../../../data/gasService'
+import { resolverCategoriaServicioPago } from '../../../utils/pagoMeta'
 import { fetchAllSupabasePages } from '../../../data/supabasePagination'
 import { getHoyVE } from '../../../utils/fechaVE'
 import { getTasaBcvNumerica } from '../../../utils/tasaBcvHelper'
@@ -490,7 +491,14 @@ export const AdminResidentes: React.FC = () => {
       const fecha = p.fecha ? p.fecha.substring(0, 10) : 'Sin fecha'
       const notasLimpias = stripPagoMeta(p.notas_admin)
       const metaP = parsePagoMeta(p.notas_admin)
-      const tagServ = metaP?.tipoServicio === 'gas' ? '⛽ Gas' : metaP?.tipoServicio === 'mixto' ? '🔀 Mixto' : '🏢 Condominio'
+      const catServ = resolverCategoriaServicioPago(metaP, p.notas_admin)
+      const tagServ = catServ === 'gas'
+        ? '⛽ Gas'
+        : catServ === 'cuota_extraordinaria'
+          ? '✨ Cuota Extra'
+          : catServ === 'mixto'
+            ? '🔀 Mixto'
+            : '🏢 Condominio'
       timelineItems.push({
         fecha,
         tipo: 'pago',
@@ -2503,8 +2511,11 @@ export const AdminResidentes: React.FC = () => {
                           <p style={{ color: '#fff', fontSize: '13.5px', fontWeight: 700, margin: 0 }}>{p.monto}</p>
                           {(() => {
                             const m = parsePagoMeta(p.notas_admin)
-                            if (m?.tipoServicio === 'gas') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#fb923c', backgroundColor: 'rgba(249,115,22,0.16)', padding: '1px 6px', borderRadius: '4px' }}>⛽ Gas</span>
-                            if (m?.tipoServicio === 'mixto') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#c084fc', backgroundColor: 'rgba(168,85,247,0.16)', padding: '1px 6px', borderRadius: '4px' }}>🔀 Mixto</span>
+                            const cat = resolverCategoriaServicioPago(m, p.notas_admin)
+                            if (cat === 'gas') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#fb923c', backgroundColor: 'rgba(249,115,22,0.16)', padding: '1px 6px', borderRadius: '4px' }}>⛽ Gas</span>
+                            if (cat === 'cuota_extraordinaria') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#a78bfa', backgroundColor: 'rgba(139,92,246,0.16)', padding: '1px 6px', borderRadius: '4px' }}>✨ Cuota Extra</span>
+                            if (cat === 'mixto') return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#c084fc', backgroundColor: 'rgba(168,85,247,0.16)', padding: '1px 6px', borderRadius: '4px' }}>🔀 Mixto</span>
+                            if (m) return <span style={{ fontSize: '9.5px', fontWeight: 800, color: '#93c5fd', backgroundColor: 'rgba(59,130,246,0.16)', padding: '1px 6px', borderRadius: '4px' }}>🏢 Condominio</span>
                             return null
                           })()}
                         </div>

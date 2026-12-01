@@ -608,12 +608,14 @@ export async function registrarPagoManualIndividual(
       }
 
       const campanaKey = `pago_manual_hist_${clave}_${apartamentoId}_${referenciaFinal}`
+      const esCuotaExtraHist = item.tipo === 'cuota_especial'
       const metaHist: PagoDomusMeta = {
-        tipoServicio: 'condominio',
+        tipoServicio: esCuotaExtraHist ? 'cuota_extraordinaria' : 'condominio',
         origenAdmin: true,
         campanaIdUnico: campanaKey,
-        condominioMontoBs: montoBs,
-        condominioMontoUsd: montoUsd,
+        ...(esCuotaExtraHist
+          ? { cuotaExtraMontoBs: montoBs, cuotaExtraMontoUsd: montoUsd, condominioMontoBs: 0, condominioMontoUsd: 0 }
+          : { condominioMontoBs: montoBs, condominioMontoUsd: montoUsd }),
       }
       const descTipo = item.tipo === 'cuota_especial' ? 'Cuota Extraordinaria' : 'Deuda Anterior'
       const notasVisibles = `Pago manual (${descTipo}: ${item.label}) · ${metodoPago} · Ref: ${referenciaFinal}${notaLimpia ? ` · ${notaLimpia}` : ''} · Registrado por ${autor}`
@@ -675,13 +677,15 @@ export async function registrarPagoManualIndividual(
         const montoOriginal = Number(celdaActual?.montoOriginal ?? colMeta.montoDefecto ?? montoBase)
 
         const metaCuota: PagoDomusMeta = {
-          tipoServicio: 'condominio',
+          tipoServicio: 'cuota_extraordinaria',
           origenAdmin: true,
           soloCuotasEspeciales: true,
           esAdelantoCuotaFutura: esAdelantado,
           campanaIdUnico: campanaKey,
-          condominioMontoBs: montoBs,
-          condominioMontoUsd: montoUsd,
+          cuotaExtraMontoBs: montoBs,
+          cuotaExtraMontoUsd: montoUsd,
+          condominioMontoBs: 0,
+          condominioMontoUsd: 0,
           cuotasEspeciales: [
             {
               columnaId,
@@ -739,12 +743,14 @@ export async function registrarPagoManualIndividual(
 
         const montoOriginal = Number(celdaFila?.monto ?? filaEspecial.montoDefecto ?? montoBase)
         const metaCuota: PagoDomusMeta = {
-          tipoServicio: 'condominio',
+          tipoServicio: 'cuota_extraordinaria',
           origenAdmin: true,
           soloCuotasEspeciales: true,
           campanaIdUnico: campanaKey,
-          condominioMontoBs: montoBs,
-          condominioMontoUsd: montoUsd,
+          cuotaExtraMontoBs: montoBs,
+          cuotaExtraMontoUsd: montoUsd,
+          condominioMontoBs: 0,
+          condominioMontoUsd: 0,
           cuotasEspeciales: [
             {
               columnaId,

@@ -1556,11 +1556,14 @@ export async function guardarCeldaPersonalizada(params: {
           const montoUsd = monedaFinal === 'USD' ? montoNum : Number((montoNum / tasa).toFixed(2))
           const ref = (params.referencia || '').trim() || `CUOTA-${anio}-${params.columnaId.slice(-6).toUpperCase()}`
           const meta: PagoDomusMeta = {
-            tipoServicio: 'condominio',
+            tipoServicio: 'cuota_extraordinaria',
             origenAdmin: true,
+            soloCuotasEspeciales: true,
             campanaIdUnico: campanaKey,
-            condominioMontoBs: montoBs,
-            condominioMontoUsd: montoUsd,
+            cuotaExtraMontoBs: montoBs,
+            cuotaExtraMontoUsd: montoUsd,
+            condominioMontoBs: 0,
+            condominioMontoUsd: 0,
             cuotasEspeciales: [{
               columnaId: params.columnaId,
               titulo: colMeta?.titulo || 'Cuota Extraordinaria',

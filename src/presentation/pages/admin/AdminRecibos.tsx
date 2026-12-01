@@ -3,10 +3,15 @@ import { useSearchParams } from 'react-router-dom'
 import { supabase } from '../../../data/supabase'
 import { appCache } from '../../../data/cacheService'
 import { useAuth } from '../../../application/contexts/AuthContext'
-import { despacharEmailPagoAprobado } from '../../../data/emailService'
+import { despacharEmailPagoAprobado, despacharEmailComprobantePagoItem } from '../../../data/emailService'
 import { aplicarPagoConPrelacion } from '../../../data/pagosPrelacionService'
 import { liquidarCuotasEspecialesDesdePago } from '../../../data/calendarioDeudasService'
 import { acreditarFondoReservaPorRecibo, inferirMonedaPago } from '../../../data/fondoReservaService'
+import {
+  resolverCategoriaServicioPago,
+  calcularDesgloseMontosServicio,
+  TipoServicioPago,
+} from '../../../utils/pagoMeta'
 import {
   parsePagoMeta,
   stripPagoMeta,
@@ -33,7 +38,7 @@ interface PagoAdmin {
   notas_admin?: string | null
   notas_limpias?: string | null
   metaDomus?: PagoDomusMeta | null
-  servicio: 'gas' | 'condominio' | 'mixto'
+  servicio: TipoServicioPago
   comprobante_url?: string | null
   apartamento: { numero: string; id?: string } | null
   residente_nombre?: string | null
@@ -57,7 +62,7 @@ export const AdminRecibos: React.FC = () => {
   const [contadoresEstado, setContadoresEstado] = useState({ todos: 0, pendiente: 0, aprobado: 0, rechazado: 0 })
   const [loading, setLoading] = useState(true)
   const [filtro, setFiltro] = useState<string>(initialFilter)
-  const [filtroServicio, setFiltroServicio] = useState<'todos' | 'condominio' | 'gas' | 'mixto'>('todos')
+  const [filtroServicio, setFiltroServicio] = useState<'todos' | TipoServicioPago>('todos')
   const [selected, setSelected] = useState<PagoAdmin | null>(null)
   const [nota, setNota] = useState('')
   const [procesandoId, setProcesandoId] = useState<string | null>(null)
@@ -122,7 +127,7 @@ export const AdminRecibos: React.FC = () => {
           const mapped = (pagosRes.data || []).map((r: any) => {
             const notasLimpias = stripPagoMeta(r.notas_admin)
             const metaDomus = parsePagoMeta(r.notas_admin)
-            const servicio: 'gas' | 'condominio' | 'mixto' = metaDomus?.tipoServicio || 'condominio'
+            const servicio: TipoServicioPago = resolverCategoriaServicioPago(metaDomus, r.notas_admin)
 
             let banco = 'Transferencia'
             if (notasLimpias && notasLimpias.includes('Banco')) {
@@ -222,27 +227,28 @@ export const AdminRecibos: React.FC = () => {
   const countTodos = contadoresEstado.todos || pagos.length
   const countGas = pagos.filter(p => p.servicio === 'gas').length
   const countCondominio = pagos.filter(p => p.servicio === 'condominio').length
+  const countCuotaExtra = pagos.filter(p => p.servicio === 'cuota_extraordinaria').length
   const countMixto = pagos.filter(p => p.servicio === 'mixto').length
 
   // Totales diferenciados por servicio (pagos aprobados)
   const resumenServicios = pagos.reduce(
     (acc, p) => {
       if (p.estado !== 'aprobado') return acc
-      if (p.servicio === 'gas') {
-        acc.gasBs += Number(p.monto_bs || 0)
-        acc.gasUsd += Number(p.monto_usd || 0)
-      } else if (p.servicio === 'mixto' && p.metaDomus) {
-        acc.gasBs += Number(p.metaDomus.gasMontoBs || 0)
-        acc.gasUsd += Number(p.metaDomus.gasMontoUsd || 0)
-        acc.condBs += Number(p.metaDomus.condominioMontoBs || 0)
-        acc.condUsd += Number(p.metaDomus.condominioMontoUsd || 0)
-      } else {
-        acc.condBs += Number(p.monto_bs || 0)
-        acc.condUsd += Number(p.monto_usd || 0)
-      }
+      const d = calcularDesgloseMontosServicio(
+        p.metaDomus,
+        Number(p.monto_bs || 0),
+        Number(p.monto_usd || 0),
+        p.notas_admin
+      )
+      acc.gasBs += d.gasBs
+      acc.gasUsd += d.gasUsd
+      acc.condBs += d.condominioBs
+      acc.condUsd += d.condominioUsd
+      acc.extraBs += d.cuotaExtraBs
+      acc.extraUsd += d.cuotaExtraUsd
       return acc
     },
-    { gasBs: 0, gasUsd: 0, condBs: 0, condUsd: 0 }
+    { gasBs: 0, gasUsd: 0, condBs: 0, condUsd: 0, extraBs: 0, extraUsd: 0 }
   )
 
   const filtrados = pagos.filter(p => {
@@ -400,15 +406,22 @@ export const AdminRecibos: React.FC = () => {
         const fechaPagoStr = pagoDb?.fecha_pago || selected?.fecha_pago || pagoObj?.fecha_pago || getHoyVE()
         const aptoNumPre = selected?.apartamento?.numero || pagoObj?.apartamento?.numero || ''
 
+        const desglosePago = calcularDesgloseMontosServicio(
+          metaPago,
+          montoTotalBs,
+          montoTotalUsd,
+          pagoDb?.notas_admin || notasFinal
+        )
+
         if (aptoId) {
-          // A. Reconciliar porción de Gas Comunal si el pago es de Gas o Mixto
-          if (metaPago && (metaPago.tipoServicio === 'gas' || metaPago.tipoServicio === 'mixto')) {
+          // A. Reconciliar porción de Gas Comunal si el pago incluye Gas
+          if (desglosePago.servicio === 'gas' || desglosePago.gasBs > 0.01 || desglosePago.gasUsd > 0.01) {
             try {
               await aprobarPagoGasDesdeReporte({
                 pagoReportadoId: id,
                 apartamentoId: aptoId,
                 apartamentoNumero: aptoNumPre,
-                meta: metaPago,
+                meta: metaPago || { tipoServicio: 'gas' },
                 montoTotalBs,
                 montoTotalUsd,
                 referencia: refPago,
@@ -421,75 +434,86 @@ export const AdminRecibos: React.FC = () => {
             }
           }
 
-          // B. Aplicar porción de Condominio Ordinario con prelación (NUNCA para pagos solo Gas)
-          const debeAplicarCondominio =
-            !metaPago ||
-            metaPago.tipoServicio === 'condominio' ||
-            (metaPago.tipoServicio === 'mixto' && ((metaPago.condominioMontoBs || 0) > 0.05 || (metaPago.condominioMontoUsd || 0) > 0.05))
+          // B. Liquidar Cuotas Extraordinarias del calendario si fueron incluidas
+          let condBs = desglosePago.condominioBs
+          let condUsd = desglosePago.condominioUsd
+          let extraBsRestante = desglosePago.cuotaExtraBs
+          let extraUsdRestante = desglosePago.cuotaExtraUsd
 
-          if (debeAplicarCondominio) {
-            let condBs = metaPago?.tipoServicio === 'mixto' ? Number(metaPago.condominioMontoBs || 0) : montoTotalBs
-            let condUsd = metaPago?.tipoServicio === 'mixto' ? Number(metaPago.condominioMontoUsd ?? 0) : Number(pagoDb?.monto_usd || 0)
-
-            // Liquidar cuotas extraoficiales / especiales seleccionadas (vigentes o adelantadas futuras) antes de prelación ordinaria
-            if (metaPago?.cuotasEspeciales && metaPago.cuotasEspeciales.length > 0 && (condBs > 0.01 || condUsd > 0.01)) {
-              try {
-                const resCuotas = await liquidarCuotasEspecialesDesdePago({
-                  apartamentoId: aptoId,
-                  pagoReportadoId: id,
-                  cuotasEspeciales: metaPago.cuotasEspeciales,
-                  montoDisponibleBs: condBs,
-                  montoDisponibleUsd: condUsd,
-                  tasaBcv: tasaActual,
-                  esAdelantado: Boolean(metaPago.esAdelantoCuotaFutura),
-                  fechaPago: fechaPagoStr
-                })
+          if (metaPago?.cuotasEspeciales && metaPago.cuotasEspeciales.length > 0 && (extraBsRestante > 0.01 || extraUsdRestante > 0.01 || condBs > 0.01 || condUsd > 0.01)) {
+            try {
+              const budgetExtraBs = extraBsRestante > 0.01 ? extraBsRestante : condBs
+              const budgetExtraUsd = extraUsdRestante > 0.01 ? extraUsdRestante : condUsd
+              const resCuotas = await liquidarCuotasEspecialesDesdePago({
+                apartamentoId: aptoId,
+                pagoReportadoId: id,
+                cuotasEspeciales: metaPago.cuotasEspeciales,
+                montoDisponibleBs: budgetExtraBs,
+                montoDisponibleUsd: budgetExtraUsd,
+                tasaBcv: tasaActual,
+                esAdelantado: Boolean(metaPago.esAdelantoCuotaFutura),
+                fechaPago: fechaPagoStr
+              })
+              if (extraBsRestante > 0.01 || extraUsdRestante > 0.01) {
+                extraBsRestante = Math.max(0, Number((extraBsRestante - resCuotas.liquidadoBs).toFixed(2)))
+                extraUsdRestante = Math.max(0, Number((extraUsdRestante - resCuotas.liquidadoUsd).toFixed(2)))
+              } else {
                 condBs = Math.max(0, Number((condBs - resCuotas.liquidadoBs).toFixed(2)))
                 condUsd = Math.max(0, Number((condUsd - resCuotas.liquidadoUsd).toFixed(2)))
-              } catch (errCuota) {
-                console.warn('[AdminRecibos] Aviso liquidando cuotas especiales:', errCuota)
               }
+            } catch (errCuota) {
+              console.warn('[AdminRecibos] Aviso liquidando cuotas especiales:', errCuota)
             }
+          }
 
-            if (!metaPago?.soloCuotasEspeciales && (condBs > 0.01 || condUsd > 0.01)) {
-              try {
-                const resPrelacion = await aplicarPagoConPrelacion(
-                  {
-                    id,
-                    apartamento_id: aptoId,
-                    monto_bs: condBs,
-                    monto_usd: condUsd > 0 ? condUsd : null,
+          // C. Aplicar Condominio Ordinario con prelación (NUNCA para Gas ni para Cuota Extraordinaria de calendario)
+          const prelacionBs =
+            condBs > 0.01 || condUsd > 0.01
+              ? condBs
+              : (desglosePago.servicio === 'cuota_extraordinaria' && !metaPago?.soloCuotasEspeciales ? extraBsRestante : 0)
+          const prelacionUsd =
+            condBs > 0.01 || condUsd > 0.01
+              ? condUsd
+              : (desglosePago.servicio === 'cuota_extraordinaria' && !metaPago?.soloCuotasEspeciales ? extraUsdRestante : 0)
+
+          if (!metaPago?.soloCuotasEspeciales && (prelacionBs > 0.01 || prelacionUsd > 0.01)) {
+            try {
+              const resPrelacion = await aplicarPagoConPrelacion(
+                {
+                  id,
+                  apartamento_id: aptoId,
+                  monto_bs: prelacionBs,
+                  monto_usd: prelacionUsd > 0 ? prelacionUsd : null,
+                  referencia: refPago,
+                  banco_origen: selected?.banco_origen || pagoObj?.banco_origen || 'Transferencia',
+                  fecha_pago: fechaPagoStr,
+                  tasa_bcv: tasaActual
+                },
+                tasaActual,
+                config?.fecha_inicio_gestion
+              )
+              console.log('[AdminRecibos] Resultado conciliación con prelación:', resPrelacion)
+
+              // Acreditar Fondo de Reserva únicamente para recibos ordinarios liquidados al 100% (nunca abonos parciales ni cuotas extraordinarias)
+              if (resPrelacion.success && resPrelacion.recibosLiquidados.length > 0 && desglosePago.servicio !== 'cuota_extraordinaria') {
+                const monedaFondo = inferirMonedaPago({
+                  metodo: pagoDb?.metodo,
+                  montoUsd: prelacionUsd > 0 ? prelacionUsd : pagoDb?.monto_usd ?? selected?.monto_usd,
+                  montoBs: prelacionBs > 0 ? prelacionBs : pagoDb?.monto_bs ?? selected?.monto_bs,
+                })
+                for (const recId of resPrelacion.recibosLiquidados) {
+                  await acreditarFondoReservaPorRecibo({
+                    reciboId: recId,
+                    monedaPago: monedaFondo,
+                    tasaBcv: tasaActual,
+                    pagoReportadoId: id,
                     referencia: refPago,
-                    banco_origen: selected?.banco_origen || pagoObj?.banco_origen || 'Transferencia',
-                    fecha_pago: fechaPagoStr,
-                    tasa_bcv: tasaActual
-                  },
-                  tasaActual,
-                  config?.fecha_inicio_gestion
-                )
-                console.log('[AdminRecibos] Resultado conciliación con prelación:', resPrelacion)
-
-                // C. Acreditar Fondo de Reserva únicamente para recibos ordinarios liquidados al 100% (nunca abonos parciales)
-                if (resPrelacion.success && resPrelacion.recibosLiquidados.length > 0) {
-                  const monedaFondo = inferirMonedaPago({
-                    metodo: pagoDb?.metodo,
-                    montoUsd: condUsd > 0 ? condUsd : pagoDb?.monto_usd ?? selected?.monto_usd,
-                    montoBs: condBs > 0 ? condBs : pagoDb?.monto_bs ?? selected?.monto_bs,
+                    autorNombre: perfil?.nombre_completo || 'Administrador',
                   })
-                  for (const recId of resPrelacion.recibosLiquidados) {
-                    await acreditarFondoReservaPorRecibo({
-                      reciboId: recId,
-                      monedaPago: monedaFondo,
-                      tasaBcv: tasaActual,
-                      pagoReportadoId: id,
-                      referencia: refPago,
-                      autorNombre: perfil?.nombre_completo || 'Administrador',
-                    })
-                  }
                 }
-              } catch (errPrel) {
-                console.error('[AdminRecibos] Error aplicando prelación de pago:', errPrel)
               }
+            } catch (errPrel) {
+              console.error('[AdminRecibos] Error aplicando prelación de pago:', errPrel)
             }
           }
         }
@@ -562,27 +586,46 @@ export const AdminRecibos: React.FC = () => {
           }
 
           if (emailDestino && emailDestino.includes('@')) {
-            console.log(`[AdminRecibos] Despachando email de agradecimiento y solvencia a: ${emailDestino} (Apto ${aptoNum})`)
-            const emailRes = await despacharEmailPagoAprobado({
-              destinatarioEmail: emailDestino,
-              apartamentoNumero: aptoNum,
-              propietarioNombre: nombreDestino,
-              edificioNombre: config?.nombre_edificio || 'Condominio Domus',
-              montoUsd: montoFinalUsd,
-              montoBs: montoFinalBs,
-              referencia: pagoDb?.referencia || selected?.numero_referencia || pagoObj?.numero_referencia || 'S/R',
-              fechaPago: pagoDb?.fecha_pago || selected?.fecha_pago || pagoObj?.fecha_pago || getHoyVE(),
-              bancoOrigen: bancoFinal
-            })
+            console.log(`[AdminRecibos] Despachando email de confirmación de pago a: ${emailDestino} (Apto ${aptoNum})`)
+            const emailRes = desglosePago.servicio === 'cuota_extraordinaria'
+              ? await despacharEmailComprobantePagoItem({
+                  datos: {
+                    destinatarioEmail: emailDestino,
+                    tipoConcepto: 'cuota_especial',
+                    conceptoLabel: metaPago?.cuotasEspeciales?.map(c => c.titulo).filter(Boolean).join(', ') || 'Cuota Extraordinaria',
+                    apartamentoNumero: aptoNum,
+                    propietarioNombre: nombreDestino,
+                    edificioNombre: config?.nombre_edificio || 'Condominio Domus',
+                    rifEdificio: config?.rif,
+                    montoUsd: montoFinalUsd,
+                    montoBs: montoFinalBs,
+                    monedaOriginal: pagoDb?.monto_usd && Number(pagoDb.monto_usd) > 0 ? 'USD' : 'BS',
+                    tasaBcv: tasaActual,
+                    referencia: pagoDb?.referencia || selected?.numero_referencia || pagoObj?.numero_referencia || 'S/R',
+                    metodoPago: bancoFinal,
+                    fechaPago: pagoDb?.fecha_pago || selected?.fecha_pago || pagoObj?.fecha_pago || getHoyVE(),
+                  },
+                })
+              : await despacharEmailPagoAprobado({
+                  destinatarioEmail: emailDestino,
+                  apartamentoNumero: aptoNum,
+                  propietarioNombre: nombreDestino,
+                  edificioNombre: config?.nombre_edificio || 'Condominio Domus',
+                  montoUsd: montoFinalUsd,
+                  montoBs: montoFinalBs,
+                  referencia: pagoDb?.referencia || selected?.numero_referencia || pagoObj?.numero_referencia || 'S/R',
+                  fechaPago: pagoDb?.fecha_pago || selected?.fecha_pago || pagoObj?.fecha_pago || getHoyVE(),
+                  bancoOrigen: bancoFinal
+                })
             console.log('[AdminRecibos] Resultado email enviado:', emailRes)
             if (emailRes.ok) {
-              setToastMsg(`✅ Pago aprobado y correo de solvencia enviado a ${emailDestino}`)
+              setToastMsg(`✅ Pago aprobado y comprobante enviado a ${emailDestino}`)
             } else {
-              setToastMsg(`✅ Pago aprobado y recibo marcado como solvente`)
+              setToastMsg(`✅ Pago aprobado y conciliado correctamente`)
             }
           } else {
             console.log(`[AdminRecibos] Apto ${aptoNum} no posee correo registrado, se omite envío.`)
-            setToastMsg(`✅ Pago aprobado y recibo marcado como solvente`)
+            setToastMsg(`✅ Pago aprobado y conciliado correctamente`)
           }
         } catch (emailErr) {
           console.warn('[AdminRecibos] Error despachando email automático:', emailErr)
@@ -718,7 +761,7 @@ export const AdminRecibos: React.FC = () => {
       {/* KPIs diferenciados por servicio (Aprobados) */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
         gap: '12px',
         marginBottom: '18px'
       }}>
@@ -736,6 +779,23 @@ export const AdminRecibos: React.FC = () => {
           </div>
           <div style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 600 }}>
             ≈ ${resumenServicios.condUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD
+          </div>
+        </div>
+
+        <div style={{
+          backgroundColor: '#141414',
+          border: '1px solid rgba(234, 179, 8, 0.32)',
+          borderRadius: '14px',
+          padding: '14px 18px'
+        }}>
+          <div style={{ fontSize: '11px', fontWeight: 800, color: '#facc15', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+            ✨ Recaudado Cuotas Extraordinarias
+          </div>
+          <div style={{ fontSize: '18px', fontWeight: 900, color: '#fff', marginTop: '4px' }}>
+            Bs. {resumenServicios.extraBs.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </div>
+          <div style={{ fontSize: '12px', color: '#fde047', fontWeight: 600 }}>
+            ≈ ${resumenServicios.extraUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD
           </div>
         </div>
 
@@ -806,6 +866,7 @@ export const AdminRecibos: React.FC = () => {
           {[
             { id: 'todos', label: 'Todos Servicios', count: pagos.length, color: '#94a3b8' },
             { id: 'condominio', label: '🏢 Condominio', count: countCondominio, color: '#60a5fa' },
+            { id: 'cuota_extraordinaria', label: '✨ Cuota Extra', count: countCuotaExtra, color: '#facc15' },
             { id: 'gas', label: '⛽ Gas', count: countGas, color: '#fb923c' },
             { id: 'mixto', label: '🔀 Mixto', count: countMixto, color: '#c084fc' },
           ].map(sf => {
@@ -898,25 +959,37 @@ export const AdminRecibos: React.FC = () => {
                       <span style={{
                         backgroundColor: pago.servicio === 'gas'
                           ? 'rgba(249, 115, 22, 0.16)'
-                          : pago.servicio === 'mixto'
-                            ? 'rgba(168, 85, 247, 0.16)'
-                            : 'rgba(59, 130, 246, 0.14)',
+                          : pago.servicio === 'cuota_extraordinaria'
+                            ? 'rgba(234, 179, 8, 0.16)'
+                            : pago.servicio === 'mixto'
+                              ? 'rgba(168, 85, 247, 0.16)'
+                              : 'rgba(59, 130, 246, 0.14)',
                         color: pago.servicio === 'gas'
                           ? '#fb923c'
-                          : pago.servicio === 'mixto'
-                            ? '#c084fc'
-                            : '#60a5fa',
+                          : pago.servicio === 'cuota_extraordinaria'
+                            ? '#facc15'
+                            : pago.servicio === 'mixto'
+                              ? '#c084fc'
+                              : '#60a5fa',
                         border: `1px solid ${pago.servicio === 'gas'
                           ? 'rgba(249, 115, 22, 0.35)'
-                          : pago.servicio === 'mixto'
-                            ? 'rgba(168, 85, 247, 0.35)'
-                            : 'rgba(59, 130, 246, 0.3)'}`,
+                          : pago.servicio === 'cuota_extraordinaria'
+                            ? 'rgba(234, 179, 8, 0.4)'
+                            : pago.servicio === 'mixto'
+                              ? 'rgba(168, 85, 247, 0.35)'
+                              : 'rgba(59, 130, 246, 0.3)'}`,
                         padding: '2px 8px',
                         borderRadius: '6px',
                         fontSize: '11px',
                         fontWeight: 700,
                       }}>
-                        {pago.servicio === 'gas' ? '⛽ Gas Comunal' : pago.servicio === 'mixto' ? '🔀 Mixto (Cond. + Gas)' : '🏢 Condominio'}
+                        {pago.servicio === 'gas'
+                          ? '⛽ Gas Comunal'
+                          : pago.servicio === 'cuota_extraordinaria'
+                            ? '✨ Cuota Extraordinaria'
+                            : pago.servicio === 'mixto'
+                              ? '🔀 Mixto'
+                              : '🏢 Condominio'}
                       </span>
                       {(pago.metaDomus?.esAdelantoCuotaFutura || pago.metaDomus?.cuotasEspeciales?.some(c => c.esAdelantado)) && (
                         <span style={{
@@ -962,16 +1035,28 @@ export const AdminRecibos: React.FC = () => {
                       </div>
                     )}
 
-                    {pago.servicio === 'mixto' && pago.metaDomus && (
-                      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px', fontSize: '11px' }}>
-                        <span style={{ color: '#fb923c', fontWeight: 700 }}>
-                          ⛽ Gas: Bs. {Number(pago.metaDomus.gasMontoBs || 0).toLocaleString('es-VE', { minimumFractionDigits: 2 })} (${Number(pago.metaDomus.gasMontoUsd || 0).toFixed(2)})
-                        </span>
-                        <span style={{ color: '#60a5fa', fontWeight: 700 }}>
-                          🏢 Condominio: Bs. {Number(pago.metaDomus.condominioMontoBs || 0).toLocaleString('es-VE', { minimumFractionDigits: 2 })} (${Number(pago.metaDomus.condominioMontoUsd || 0).toFixed(2)})
-                        </span>
-                      </div>
-                    )}
+                    {pago.servicio === 'mixto' && pago.metaDomus && (() => {
+                      const d = calcularDesgloseMontosServicio(pago.metaDomus, pago.monto_bs, Number(pago.monto_usd || 0), pago.notas_admin)
+                      return (
+                        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px', fontSize: '11px' }}>
+                          {(d.gasBs > 0.01 || d.gasUsd > 0.01) && (
+                            <span style={{ color: '#fb923c', fontWeight: 700 }}>
+                              ⛽ Gas: Bs. {d.gasBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })} (${d.gasUsd.toFixed(2)})
+                            </span>
+                          )}
+                          {(d.condominioBs > 0.01 || d.condominioUsd > 0.01) && (
+                            <span style={{ color: '#60a5fa', fontWeight: 700 }}>
+                              🏢 Condominio: Bs. {d.condominioBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })} (${d.condominioUsd.toFixed(2)})
+                            </span>
+                          )}
+                          {(d.cuotaExtraBs > 0.01 || d.cuotaExtraUsd > 0.01) && (
+                            <span style={{ color: '#facc15', fontWeight: 700 }}>
+                              ✨ Cuota Extra: Bs. {d.cuotaExtraBs.toLocaleString('es-VE', { minimumFractionDigits: 2 })} (${d.cuotaExtraUsd.toFixed(2)})
+                            </span>
+                          )}
+                        </div>
+                      )
+                    })()}
                   </div>
 
                   <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
