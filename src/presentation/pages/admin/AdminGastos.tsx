@@ -64,6 +64,14 @@ const MESES = [
 ]
 const HOY_STR = getHoyVE()
 const MES_STR = getMesActualVE()
+const ANIOS_BASE_GASTOS = [2026, 2027]
+
+const getAniosDisponiblesGastos = (ymActual?: string): number[] => {
+  const anioSel = Number((ymActual || '').split('-')[0])
+  const set = new Set<number>(ANIOS_BASE_GASTOS)
+  if (!isNaN(anioSel) && anioSel >= 2020 && anioSel <= 2050) set.add(anioSel)
+  return Array.from(set).sort((a, b) => a - b)
+}
 
 const EMPTY_FORM = {
   descripcion: '', categoria: 'espacios_comunes', tipo: 'ordinario',
@@ -215,9 +223,14 @@ export const AdminGastos: React.FC = () => {
     if (error) {
       alert('Error: ' + error.message)
     } else if (data) {
-      setGastos(prev => [data, ...prev])
+      const mesGuardado = String(data.mes_aplicacion || '').slice(0, 7) || form.mes_aplicacion
       appCache.invalidateTags(['gastos', 'recibos'])
-      setForm(EMPTY_FORM)
+      if (mesGuardado === filtroMes) {
+        setGastos(prev => [data, ...prev])
+      } else {
+        setFiltroMes(mesGuardado)
+      }
+      setForm({ ...EMPTY_FORM, mes_aplicacion: mesGuardado })
       setFacturaFile(null)
       setFacturaPreview(null)
       setTransferenciaFile(null)
@@ -350,8 +363,13 @@ export const AdminGastos: React.FC = () => {
 
     if (error) { alert('Error al editar: ' + error.message) }
     else if (data) {
-      setGastos(prev => prev.map(x => x.id === g.id ? data : x))
       appCache.invalidateTags(['gastos', 'recibos'])
+      const mesActualizado = String(data.mes_aplicacion || '').slice(0, 7)
+      if (mesActualizado && mesActualizado !== filtroMes) {
+        setGastos(prev => prev.filter(x => x.id !== g.id))
+      } else {
+        setGastos(prev => prev.map(x => x.id === g.id ? data : x))
+      }
       cancelarEdicion()
     }
     setGuardandoEdit(false)
@@ -448,7 +466,7 @@ export const AdminGastos: React.FC = () => {
           .gastos-filter-bar {
             width: 100%;
           }
-          .gastos-filter-bar input[type="month"] {
+          .gastos-filter-bar select {
             flex: 1;
           }
           .gasto-amounts-pill {
@@ -492,7 +510,7 @@ export const AdminGastos: React.FC = () => {
         </div>
         <button
           className="gastos-header-btn"
-          onClick={() => { setShowForm(!showForm); setForm(EMPTY_FORM) }}
+          onClick={() => { setShowForm(!showForm); setForm({ ...EMPTY_FORM, mes_aplicacion: filtroMes }) }}
           style={{
             backgroundColor: showForm ? '#2a2a2a' : 'var(--color-accent, #f97316)',
             color: '#fff',
@@ -579,11 +597,12 @@ export const AdminGastos: React.FC = () => {
         </span>
 
         <div className="gastos-filter-bar">
-          <input
-            type="month"
-            value={filtroMes}
-            onChange={e => setFiltroMes(e.target.value)}
-            style={{
+          {(() => {
+            const [anioValStr, mesValStr] = (filtroMes || MES_STR).split('-')
+            const anioVal = Number(anioValStr) || 2026
+            const mesVal = mesValStr || '01'
+            const aniosLista = getAniosDisponiblesGastos(filtroMes)
+            const selectFilterStyle: React.CSSProperties = {
               backgroundColor: '#141414',
               border: '1px solid #2a2a2a',
               color: '#fff',
@@ -592,8 +611,36 @@ export const AdminGastos: React.FC = () => {
               fontSize: '13px',
               outline: 'none',
               cursor: 'pointer'
-            }}
-          />
+            }
+            return (
+              <>
+                <select
+                  aria-label="Mes a consultar"
+                  value={mesVal}
+                  onChange={e => setFiltroMes(`${anioVal}-${e.target.value}`)}
+                  style={selectFilterStyle}
+                >
+                  {MESES.map((m, idx) => (
+                    <option key={m} value={String(idx + 1).padStart(2, '0')}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Año a consultar"
+                  value={anioVal}
+                  onChange={e => setFiltroMes(`${e.target.value}-${mesVal}`)}
+                  style={selectFilterStyle}
+                >
+                  {aniosLista.map(y => (
+                    <option key={y} value={y}>
+                      {y}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )
+          })()}
           <button
             onClick={() => cargarGastos(true)}
             title="Recargar gastos"
@@ -1156,7 +1203,40 @@ const FormFields: React.FC<FormFieldsProps> = ({
         </div>
         <div>
           <label style={lS}>Mes de aplicación</label>
-          <input type="month" style={iS} value={form.mes_aplicacion} onChange={e => setForm(f => ({ ...f, mes_aplicacion: e.target.value }))} />
+          {(() => {
+            const [anioValStr, mesValStr] = (form.mes_aplicacion || MES_STR).split('-')
+            const anioVal = Number(anioValStr) || 2026
+            const mesVal = mesValStr || '01'
+            const aniosLista = getAniosDisponiblesGastos(form.mes_aplicacion)
+            return (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '8px' }}>
+                <select
+                  aria-label="Mes de aplicación"
+                  style={iS}
+                  value={mesVal}
+                  onChange={e => setForm(f => ({ ...f, mes_aplicacion: `${anioVal}-${e.target.value}` }))}
+                >
+                  {MESES.map((m, idx) => (
+                    <option key={m} value={String(idx + 1).padStart(2, '0')}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Año de aplicación"
+                  style={{ ...iS, width: 'auto', minWidth: '88px' }}
+                  value={anioVal}
+                  onChange={e => setForm(f => ({ ...f, mes_aplicacion: `${e.target.value}-${mesVal}` }))}
+                >
+                  {aniosLista.map(y => (
+                    <option key={y} value={y}>
+                      {y}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )
+          })()}
         </div>
       </div>
 
