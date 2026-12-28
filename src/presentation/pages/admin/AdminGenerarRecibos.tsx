@@ -17,6 +17,7 @@ interface Apartamento {
 }
 interface GastoComun {
   id: string; descripcion: string; categoria: string; tipo: string
+  es_informativo?: boolean
   monto_usd: number; monto_bs: number; mes_aplicacion: string
 }
 interface CargoEspecial {
@@ -141,8 +142,13 @@ export const AdminGenerarRecibos: React.FC = () => {
   const totalRecaudadoPosUsd = fondoGeneralPosUsd + fondoLocalesPosUsd
   const totalRecaudadoPosBs  = fondoGeneralPosBs + fondoLocalesPosBs
 
-  const totalGastosBrutosUsd = gastos.reduce((s, g) => s + (g.monto_usd || 0), 0)
-  const totalGastosBrutosBs  = gastos.reduce((s, g) => s + (g.monto_bs  || 0), 0)
+  const gastosCobrables = gastos.filter(g => !g.es_informativo)
+  const gastosInformativos = gastos.filter(g => Boolean(g.es_informativo))
+
+  const totalGastosBrutosUsd = gastosCobrables.reduce((s, g) => s + (g.monto_usd || 0), 0)
+  const totalGastosBrutosBs  = gastosCobrables.reduce((s, g) => s + (g.monto_bs  || 0), 0)
+  const totalGastosInformativosUsd = gastosInformativos.reduce((s, g) => s + (g.monto_usd || 0), 0)
+  const totalGastosInformativosBs  = gastosInformativos.reduce((s, g) => s + (g.monto_bs  || 0), 0)
 
   // Locales activos del mes
   const localesActivos = locales.filter(l => l.estado === 'activo' && Number(l.monto_usd) > 0)
@@ -191,7 +197,7 @@ export const AdminGenerarRecibos: React.FC = () => {
           .maybeSingle(),
         supabase
           .from('gastos_comunes')
-          .select('id, descripcion, categoria, tipo, monto_usd, monto_bs, mes_aplicacion, created_at')
+          .select('id, descripcion, categoria, tipo, es_informativo, monto_usd, monto_bs, mes_aplicacion, created_at')
           .gte('mes_aplicacion', mesStr).lte('mes_aplicacion', mesStr)
           .order('created_at', { ascending: true }),
         supabase.from('apartamentos')
@@ -532,7 +538,13 @@ export const AdminGenerarRecibos: React.FC = () => {
         estado:            'pendiente',
         es_indexado:       esIndexado,
         data_json: {
-          gastos: gastos.map(g => ({ descripcion: g.descripcion, monto_usd: g.monto_usd, monto_bs: g.monto_bs, categoria: g.categoria })),
+          gastos: gastos.map(g => ({
+            descripcion: g.descripcion,
+            monto_usd: g.monto_usd,
+            monto_bs: g.monto_bs,
+            categoria: g.categoria,
+            ...(g.es_informativo ? { es_informativo: true } : {}),
+          })),
           cargos_especiales: cargos.filter(c => c.apartamento_id === apto.id),
           donaciones_espacios_comunes: donaciones,
           destino_fondos_locales: destinoLocales,
@@ -859,7 +871,7 @@ export const AdminGenerarRecibos: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {gastos.map(g => (
+                    {gastosCobrables.map(g => (
                       <tr key={g.id} style={{ borderBottom:'1px solid #111' }}>
                         <td style={{ color:'#ccc', padding:'7px 8px', fontWeight:600 }}>{g.descripcion}</td>
                         <td style={{ color:'#666', padding:'7px 8px', fontSize:'11px' }}>{g.categoria}</td>
@@ -867,10 +879,28 @@ export const AdminGenerarRecibos: React.FC = () => {
                         <td style={{ color:'var(--color-accent, #f97316)', padding:'7px 8px', textAlign:'right', fontWeight:700 }}>$ {fmtUsd(g.monto_usd)}</td>
                       </tr>
                     ))}
+                    {gastosInformativos.map(g => (
+                      <tr key={g.id} style={{ borderBottom:'1px solid #111', backgroundColor:'rgba(56, 189, 248, 0.05)' }}>
+                        <td style={{ color:'#7dd3fc', padding:'7px 8px', fontWeight:600 }}>
+                          {g.descripcion}{' '}
+                          <span style={{ fontSize:'10px', fontWeight:700, color:'#38bdf8', backgroundColor:'rgba(56, 189, 248, 0.14)', border:'1px solid rgba(56, 189, 248, 0.35)', borderRadius:'5px', padding:'1px 6px', marginLeft:'6px' }}>
+                            👁️ Informativo · No suma
+                          </span>
+                        </td>
+                        <td style={{ color:'#64748b', padding:'7px 8px', fontSize:'11px' }}>{g.categoria}</td>
+                        <td style={{ color:'#64748b', padding:'7px 8px', textAlign:'right', fontWeight:600 }}>Bs. {fmtBs(g.monto_bs)}</td>
+                        <td style={{ color:'#64748b', padding:'7px 8px', textAlign:'right', fontWeight:600 }}>$ {fmtUsd(g.monto_usd)}</td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
                 {/* Banner totales brutos */}
-                <div style={{ backgroundColor:'#0f0f0f', border:'1px solid #1e1e1e', borderRadius:'8px', padding:'10px 14px', display:'flex', gap:'24px', justifyContent:'flex-end' }}>
+                <div style={{ backgroundColor:'#0f0f0f', border:'1px solid #1e1e1e', borderRadius:'8px', padding:'10px 14px', display:'flex', gap:'24px', justifyContent:'flex-end', flexWrap:'wrap' }}>
+                  {gastosInformativos.length > 0 && (
+                    <span style={{ color:'#7dd3fc', fontSize:'12px', marginRight:'auto' }}>
+                      👁️ Informativos ({gastosInformativos.length}, excluidos del cobro): <strong>$ {fmtUsd(totalGastosInformativosUsd)}</strong> (Bs. {fmtBs(totalGastosInformativosBs)})
+                    </span>
+                  )}
                   <span style={{ color:'#555', fontSize:'12px' }}>SUBTOTAL GASTOS BRUTO: <strong style={{ color:'#10b981' }}>Bs. {fmtBs(totalGastosBrutosBs)}</strong></span>
                   <span style={{ color:'#555', fontSize:'12px' }}>SUBTOTAL GASTOS BRUTO: <strong style={{ color:'var(--color-accent, #f97316)' }}>$ {fmtUsd(totalGastosBrutosUsd)}</strong></span>
                 </div>
@@ -1701,7 +1731,7 @@ export const AdminGenerarRecibos: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {gastos.map((g, i) => (
+                        {gastosCobrables.map((g, i) => (
                           <tr key={g.id} style={{ backgroundColor: i % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
                             <td style={{ padding:'4px 8px', border:'1px solid #e2e8f0', color:'#1e293b' }}>{g.descripcion}</td>
                             <td style={{ padding:'4px 8px', border:'1px solid #e2e8f0', textAlign:'right', fontVariantNumeric:'tabular-nums' }}>{fmtBs(g.monto_bs)} Bs</td>
@@ -1846,6 +1876,37 @@ export const AdminGenerarRecibos: React.FC = () => {
                         </tr>
                       </tbody>
                     </table>
+
+                    {/* Bloque separado de Gastos Informativos / Pagos Externos (no suman al recibo) */}
+                    {gastosInformativos.length > 0 && (
+                      <div style={{ marginTop:'10px' }}>
+                        <table style={{ width:'100%', borderCollapse:'collapse', fontSize:'10px', border:'1px solid #bae6fd' }}>
+                          <thead>
+                            <tr style={{ backgroundColor:'#0369a1', color:'#ffffff' }}>
+                              <th style={{ padding:'5px 8px', textAlign:'left', fontWeight:700, border:'1px solid #0284c7' }}>
+                                GASTOS INFORMATIVOS / PAGOS EXTERNOS (NO SUMAN AL RECIBO)
+                              </th>
+                              <th style={{ padding:'5px 8px', textAlign:'right', fontWeight:700, minWidth:'100px', border:'1px solid #0284c7' }}>BOLÍVARES</th>
+                              <th style={{ padding:'5px 8px', textAlign:'right', fontWeight:700, minWidth:'80px', border:'1px solid #0284c7' }}>DÓLAR $</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {gastosInformativos.map((g, i) => (
+                              <tr key={g.id} style={{ backgroundColor: i % 2 === 0 ? '#f0f9ff' : '#ffffff' }}>
+                                <td style={{ padding:'4px 8px', border:'1px solid #e0f2fe', color:'#0c4a6e' }}>{g.descripcion}</td>
+                                <td style={{ padding:'4px 8px', border:'1px solid #e0f2fe', textAlign:'right', color:'#0369a1', fontVariantNumeric:'tabular-nums' }}>{fmtBs(g.monto_bs)} Bs</td>
+                                <td style={{ padding:'4px 8px', border:'1px solid #e0f2fe', textAlign:'right', color:'#0369a1', fontVariantNumeric:'tabular-nums' }}>$ {fmtUsd(g.monto_usd)}</td>
+                              </tr>
+                            ))}
+                            <tr style={{ backgroundColor:'#e0f2fe', color:'#075985', fontWeight:700 }}>
+                              <td colSpan={3} style={{ padding:'4px 8px', border:'1px solid #bae6fd', fontSize:'9.5px' }}>
+                                ℹ️ Egresos cubiertos con cuotas especiales/externas; se muestran para transparencia y no afectan tu cuota mensual.
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
 
                     {/* Banner de Ahorro por Donaciones (Si existen donaciones) */}
                     {calc.ahorroUsd > 0 && (

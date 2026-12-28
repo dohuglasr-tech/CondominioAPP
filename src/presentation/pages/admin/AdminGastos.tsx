@@ -21,6 +21,7 @@ interface GastoComun {
   descripcion: string
   categoria: string
   tipo: string
+  es_informativo?: boolean
   monto_usd: number
   monto_bs: number
   mes_aplicacion: string
@@ -75,6 +76,7 @@ const getAniosDisponiblesGastos = (ymActual?: string): number[] => {
 
 const EMPTY_FORM = {
   descripcion: '', categoria: 'espacios_comunes', tipo: 'ordinario',
+  es_informativo: false,
   monto_usd: '', monto_bs: '',
   mes_aplicacion: MES_STR, fecha_pago: HOY_STR,
   referencia: '', pagado_por: '', autorizado_por: '', notas: '',
@@ -150,7 +152,7 @@ export const AdminGastos: React.FC = () => {
         async () => {
           const { data, error } = await supabase
             .from('gastos_comunes')
-            .select('id, descripcion, categoria, tipo, monto_usd, monto_bs, mes_aplicacion, fecha_pago, referencia, pagado_por, autorizado_por, notas, factura_url, veces_editado, historial_ediciones, created_at')
+            .select('id, descripcion, categoria, tipo, es_informativo, monto_usd, monto_bs, mes_aplicacion, fecha_pago, referencia, pagado_por, autorizado_por, notas, factura_url, veces_editado, historial_ediciones, created_at')
             .gte('mes_aplicacion', desde).lte('mes_aplicacion', hasta)
             .order('created_at', { ascending: false })
           if (error) throw error
@@ -206,6 +208,7 @@ export const AdminGastos: React.FC = () => {
       descripcion: form.descripcion,
       categoria: form.categoria,
       tipo: form.tipo,
+      es_informativo: Boolean(form.es_informativo),
       monto_usd: parseFloat(String(form.monto_usd).replace(',', '.')) || 0,
       monto_bs: parseFloat(String(form.monto_bs).replace(',', '.')) || 0,
       mes_aplicacion: `${form.mes_aplicacion}-01`,
@@ -250,6 +253,7 @@ export const AdminGastos: React.FC = () => {
       descripcion: g.descripcion,
       categoria: g.categoria,
       tipo: g.tipo,
+      es_informativo: Boolean(g.es_informativo),
       monto_usd: String(g.monto_usd),
       monto_bs: String(g.monto_bs),
       mes_aplicacion: g.mes_aplicacion.slice(0, 7),
@@ -326,6 +330,7 @@ export const AdminGastos: React.FC = () => {
         descripcion: g.descripcion,
         categoria: g.categoria,
         tipo: g.tipo,
+        es_informativo: Boolean(g.es_informativo),
         monto_usd: g.monto_usd,
         monto_bs: g.monto_bs,
         mes_aplicacion: g.mes_aplicacion,
@@ -344,6 +349,7 @@ export const AdminGastos: React.FC = () => {
       descripcion: editForm.descripcion,
       categoria: editForm.categoria,
       tipo: editForm.tipo,
+      es_informativo: Boolean(editForm.es_informativo),
       monto_usd: parseFloat(String(editForm.monto_usd).replace(',', '.')) || 0,
       monto_bs: parseFloat(String(editForm.monto_bs).replace(',', '.')) || 0,
       mes_aplicacion: `${editForm.mes_aplicacion}-01`,
@@ -383,9 +389,11 @@ export const AdminGastos: React.FC = () => {
     appCache.invalidateTags(['gastos', 'recibos'])
   }
 
-  // ── Totales ──────────────────────────────────────────────────────────
-  const totalUsd = gastos.reduce((s, g) => s + (g.monto_usd || 0), 0)
-  const totalBs = gastos.reduce((s, g) => s + (g.monto_bs || 0), 0)
+  // ── Totales (excluyendo gastos informativos no cobrables) ────────────
+  const totalUsd = gastos.reduce((s, g) => s + (g.es_informativo ? 0 : (Number(g.monto_usd) || 0)), 0)
+  const totalBs = gastos.reduce((s, g) => s + (g.es_informativo ? 0 : (Number(g.monto_bs) || 0)), 0)
+  const informativosUsd = gastos.reduce((s, g) => s + (g.es_informativo ? (Number(g.monto_usd) || 0) : 0), 0)
+  const informativosCount = gastos.filter(g => Boolean(g.es_informativo)).length
 
   // ─── RENDER ────────────────────────────────────────────────────────────
   return (
@@ -554,6 +562,11 @@ export const AdminGastos: React.FC = () => {
             <span style={{ color: 'var(--color-accent, #f97316)', fontWeight: 800, fontSize: '19px' }}>
               $ {fmtUsd(totalUsd)}
             </span>
+            {informativosCount > 0 && (
+              <span style={{ display: 'block', color: '#94a3b8', fontSize: '11px', marginTop: '2px' }}>
+                👁️ +${fmtUsd(informativosUsd)} en {informativosCount} {informativosCount === 1 ? 'gasto informativo' : 'gastos informativos'} (no cobrados)
+              </span>
+            )}
           </div>
         </div>
 
@@ -797,6 +810,19 @@ export const AdminGastos: React.FC = () => {
                           }}>
                             {tipoInfo.label}
                           </span>
+                          {g.es_informativo && (
+                            <span style={{
+                              color: '#38bdf8',
+                              fontSize: '11px',
+                              fontWeight: 700,
+                              backgroundColor: 'rgba(56, 189, 248, 0.14)',
+                              border: '1px solid rgba(56, 189, 248, 0.35)',
+                              padding: '2px 8px',
+                              borderRadius: '6px'
+                            }}>
+                              👁️ Informativo (No suma al recibo)
+                            </span>
+                          )}
                           <span style={{ color: '#888', fontSize: '11px' }}>
                             📅 {mesNombre(g.mes_aplicacion.slice(0, 7))} {g.mes_aplicacion.slice(0, 4)}
                           </span>
@@ -1259,6 +1285,37 @@ const FormFields: React.FC<FormFieldsProps> = ({
             placeholder="0.00" />
         </div>
       </div>
+
+      {/* Opción: Gasto solo informativo (no se cobra ni suma al recibo) */}
+      <label
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: '10px',
+          padding: '11px 13px',
+          marginBottom: '12px',
+          borderRadius: '10px',
+          backgroundColor: form.es_informativo ? 'rgba(56, 189, 248, 0.1)' : '#0d0d0d',
+          border: form.es_informativo ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid #242424',
+          cursor: 'pointer',
+          transition: 'all 0.15s ease',
+        }}
+      >
+        <input
+          type="checkbox"
+          checked={Boolean(form.es_informativo)}
+          onChange={e => setForm(f => ({ ...f, es_informativo: e.target.checked }))}
+          style={{ width: '17px', height: '17px', marginTop: '2px', accentColor: '#38bdf8', cursor: 'pointer', flexShrink: 0 }}
+        />
+        <div>
+          <div style={{ color: form.es_informativo ? '#7dd3fc' : '#e2e8f0', fontSize: '13px', fontWeight: 700 }}>
+            👁️ Solo informativo (No sumar al recibo / Gasto externo)
+          </div>
+          <div style={{ color: '#94a3b8', fontSize: '11.5px', marginTop: '2px', lineHeight: 1.4 }}>
+            El residente verá este egreso y sus comprobantes en el recibo para transparencia (ej. pago cubierto por cuota extraoficial), pero <strong>no se cobrará ni sumará</strong> al cálculo del condominio.
+          </div>
+        </div>
+      </label>
 
       {/* Separador Transferencia */}
       <div style={{ borderTop: '1px solid #1e1e1e', margin: '14px 0', paddingTop: '12px' }}>

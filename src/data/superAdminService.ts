@@ -761,7 +761,7 @@ export async function generateFullDatabaseSnapshot(): Promise<{ filename: string
     perfiles: 'id, apartamento_id, rol, estado_cuenta, nombre_completo, cedula, telefono, condicion_habitacional, propietario_nombre, propietario_email, clave_cambiada, ultimo_acceso, created_at, updated_at',
     recibos_generados: 'id, apartamento_id, mes_facturado, tasa_bcv, total_gastos_usd, alicuota, subtotal_usd, fondo_reserva_pct, fondo_reserva_usd, cargos_extra_usd, total_usd, total_bs, estado, es_indexado, emitido_at, data_json',
     pagos_reportados: 'id, apartamento_id, reportado_por, monto_bs, monto_usd, metodo, referencia, fecha_pago, comprobante_url, estado, notas_admin, motivo_rechazo, revisado_por, fecha_revision, created_at, updated_at',
-    gastos_comunes: 'id, descripcion, categoria, tipo, monto_usd, monto_bs, mes_aplicacion, fecha_pago, referencia, pagado_por, autorizado_por, notas, factura_url, created_at',
+    gastos_comunes: 'id, descripcion, categoria, tipo, es_informativo, monto_usd, monto_bs, mes_aplicacion, fecha_pago, referencia, pagado_por, autorizado_por, notas, factura_url, created_at',
     junta_condominio: 'id, nombre, cargo, categoria, telefono, email, apartamento, descripcion_rol, horario_atencion, orden, created_at, updated_at',
     casos_comunidad: 'id, apartamento_id, tipo, titulo, descripcion, monto_usd, monto_bs, moneda, estado, involucrado_nombre, involucrado_contacto, fecha, fecha_vencimiento, notas_admin, created_at, updated_at',
     deudas_mora: 'id, apartamento_id, estado, monto_bs, monto_usd, conceptos_detalle, observaciones, fecha_corte, created_at, updated_at',

@@ -58,7 +58,8 @@ export const DescargarReciboPublico: React.FC = () => {
         descripcion: g.descripcion,
         monto_usd: g.monto_usd,
         monto_bs: g.monto_bs,
-        categoria: g.categoria
+        categoria: g.categoria,
+        es_informativo: Boolean(g.es_informativo)
       }))
 
       const cargos: ReciboCargoData[] = (r.data_json?.cargos_especiales || []).map((cg: any) => ({

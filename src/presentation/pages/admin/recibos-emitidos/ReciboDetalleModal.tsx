@@ -17,7 +17,7 @@ export interface ReciboEmitidoModalData {
   estado: 'pendiente' | 'pagado'
   es_indexado?: boolean
   data_json: {
-    gastos?: Array<{ descripcion: string; monto_usd: number; monto_bs: number; categoria?: string }>
+    gastos?: Array<{ descripcion: string; monto_usd: number; monto_bs: number; categoria?: string; es_informativo?: boolean }>
     cargos_especiales?: Array<{ tipo: string; descripcion: string; monto_usd: number; monto_bs?: number }>
     fondo_reserva_pct?: number
     notas_residentes?: string
@@ -112,10 +112,17 @@ function ReciboDetalleModalInner<T extends ReciboEmitidoModalData>({
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
               <tbody>
                 {(reciboModal.data_json?.gastos || []).map((g, idx) => (
-                  <tr key={idx} style={{ borderBottom: '1px solid #1a1a1a', backgroundColor: idx % 2 === 0 ? '#0f0f0f' : '#0a0a0a' }}>
-                    <td style={{ padding: '6px 10px', color: '#ccc' }}>{g.descripcion}</td>
-                    <td style={{ padding: '6px 10px', textAlign: 'right', color: '#10b981' }}>{fmtBs(g.monto_bs)} Bs</td>
-                    <td style={{ padding: '6px 10px', textAlign: 'right', color: '#fff', fontWeight: 600 }}>$ {fmtUsd(g.monto_usd)}</td>
+                  <tr key={idx} style={{ borderBottom: '1px solid #1a1a1a', backgroundColor: g.es_informativo ? 'rgba(56, 189, 248, 0.07)' : (idx % 2 === 0 ? '#0f0f0f' : '#0a0a0a') }}>
+                    <td style={{ padding: '6px 10px', color: g.es_informativo ? '#7dd3fc' : '#ccc' }}>
+                      {g.descripcion}
+                      {g.es_informativo && (
+                        <span style={{ marginLeft: '6px', fontSize: '9.5px', fontWeight: 700, color: '#38bdf8', backgroundColor: 'rgba(56, 189, 248, 0.15)', border: '1px solid rgba(56, 189, 248, 0.35)', borderRadius: '4px', padding: '1px 5px' }}>
+                          👁️ Informativo (No cobra)
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ padding: '6px 10px', textAlign: 'right', color: g.es_informativo ? '#7dd3fc' : '#10b981' }}>{fmtBs(g.monto_bs)} Bs</td>
+                    <td style={{ padding: '6px 10px', textAlign: 'right', color: g.es_informativo ? '#7dd3fc' : '#fff', fontWeight: 600 }}>$ {fmtUsd(g.monto_usd)}</td>
                   </tr>
                 ))}
               </tbody>

@@ -44,7 +44,7 @@ interface ReciboEmitido {
   estado: 'pendiente' | 'pagado'
   es_indexado?: boolean
   data_json: {
-    gastos?: Array<{ descripcion: string; monto_usd: number; monto_bs: number; categoria?: string }>
+    gastos?: Array<{ descripcion: string; monto_usd: number; monto_bs: number; categoria?: string; es_informativo?: boolean }>
     cargos_especiales?: Array<{ tipo: string; descripcion: string; monto_usd: number; monto_bs?: number }>
     fondo_reserva_pct?: number
     notas_residentes?: string
@@ -949,7 +949,8 @@ export const AdminRecibosEmitidos: React.FC = () => {
       descripcion: g.descripcion,
       monto_usd: g.monto_usd,
       monto_bs: g.monto_bs,
-      categoria: g.categoria
+      categoria: g.categoria,
+      es_informativo: Boolean(g.es_informativo)
     }))
 
     const cargos: ReciboCargoData[] = (r.data_json?.cargos_especiales || []).map(c => ({

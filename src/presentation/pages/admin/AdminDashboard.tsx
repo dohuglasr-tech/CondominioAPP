@@ -214,7 +214,7 @@ export const AdminDashboard: React.FC = () => {
                 .order('mes_facturado', { ascending: false })
                 .range(from, to)
             ),
-            supabase.from('gastos_comunes').select('monto_usd, monto_bs, mes_aplicacion'),
+            supabase.from('gastos_comunes').select('monto_usd, monto_bs, mes_aplicacion, es_informativo'),
             supabase.from('falencias').select('id', { count: 'exact', head: true }),
             supabase.from('propuestas').select('id', { count: 'exact', head: true }).eq('estado', 'activa'),
             supabase.from('deudas_mora').select('id, apartamento_id, monto_usd, monto_bs, estado, updated_at, created_at')
@@ -250,6 +250,7 @@ export const AdminDashboard: React.FC = () => {
       const currentRate = getTasaBcvNumerica(rate)
       if (data.gastosList) {
         data.gastosList.forEach((g: any) => {
+          if (g.es_informativo) return
           const mesGasto = (g.mes_aplicacion || '').substring(0, 7)
           if (!mesGasto || mesGasto === mesSeleccionado) {
             if (g.monto_bs && Number(g.monto_bs) > 0) {

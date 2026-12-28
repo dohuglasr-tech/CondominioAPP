@@ -165,14 +165,18 @@ export function GastosPanel({ onClose }: Props) {
     otros: { label: 'Otros', icon: '📦' }
   }
 
-  // Agrupar gastos reales del período
+  // Agrupar gastos reales del período (excluyendo informativos del total cobrable)
   const gastosAgrupados = gastos.reduce((acc, gasto) => {
     const cat = gasto.categoria && categoriasConfig[gasto.categoria] ? gasto.categoria : 'otros'
-    if (!acc[cat]) acc[cat] = { items: [], totalUsd: 0 }
+    if (!acc[cat]) acc[cat] = { items: [], totalUsd: 0, infoUsd: 0 }
     acc[cat].items.push(gasto)
-    acc[cat].totalUsd += Number(gasto.monto_usd)
+    if (gasto.es_informativo) {
+      acc[cat].infoUsd += Number(gasto.monto_usd)
+    } else {
+      acc[cat].totalUsd += Number(gasto.monto_usd)
+    }
     return acc
-  }, {} as Record<string, { items: GastoComun[], totalUsd: number }>)
+  }, {} as Record<string, { items: GastoComun[], totalUsd: number, infoUsd: number }>)
 
   // Estado para expandir categorías
   const [expandedCat, setExpandedCat] = useState<string | null>(null)
@@ -220,7 +224,7 @@ export function GastosPanel({ onClose }: Props) {
       const usd = `$${formatUsd(g.monto_usd)}`;
       const cat = categoriasConfig[g.categoria || 'otros']?.label || 'Otros';
       const tipo = TIPO_CONFIG[g.tipo]?.label || g.tipo;
-      tableData.push([cat, g.descripcion, tipo, usd, bs]);
+      tableData.push([cat, g.descripcion, g.es_informativo ? `${tipo} (Informativo - No suma)` : tipo, usd, bs]);
     });
 
     autoTable(doc, {
@@ -401,6 +405,7 @@ export function GastosPanel({ onClose }: Props) {
                             </p>
                             <p style={{ color: '#888', fontSize: '11px', marginTop: '2px' }}>
                               ${formatUsd(grupo.totalUsd)}
+                              {grupo.infoUsd > 0 ? ` · 👁️ +$${formatUsd(grupo.infoUsd)} inf.` : ''}
                             </p>
                           </div>
                           <span style={{
@@ -430,6 +435,9 @@ export function GastosPanel({ onClose }: Props) {
                                   <p style={{ color: '#ccc', fontSize: '13px', lineHeight: 1.4, wordBreak: 'break-word' }}>{item.descripcion}</p>
                                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
                                     <span style={st.badge(TIPO_CONFIG[item.tipo]?.color || '#888')}>{TIPO_CONFIG[item.tipo]?.label || item.tipo}</span>
+                                    {item.es_informativo && (
+                                      <span style={st.badge('#38bdf8')}>👁️ Informativo (No suma al recibo)</span>
+                                    )}
                                     {comp.factura_url && (
                                       <button
                                         type="button"

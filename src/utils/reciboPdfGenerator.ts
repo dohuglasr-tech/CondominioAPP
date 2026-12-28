@@ -13,6 +13,7 @@ export interface ReciboGastoData {
   monto_usd: number
   monto_bs: number
   categoria?: string
+  es_informativo?: boolean
 }
 
 export interface ReciboDonacionData {
@@ -110,8 +111,10 @@ export async function generarPDFRecibo(
   const cAccent: [number,number,number] = [249, 115, 22]   // Brand Orange
 
   const alicuota = getAlicuotaDecimal(apto.alicuota)
-  const totalGastosBrutosUsd = gastos.reduce((s, g) => s + (g.monto_usd || 0), 0)
-  const totalGastosBrutosBs  = gastos.reduce((s, g) => s + (g.monto_bs || 0), 0)
+  const gastosCobrables = gastos.filter(g => !g.es_informativo)
+  const gastosInformativos = gastos.filter(g => Boolean(g.es_informativo))
+  const totalGastosBrutosUsd = gastosCobrables.reduce((s, g) => s + (g.monto_usd || 0), 0)
+  const totalGastosBrutosBs  = gastosCobrables.reduce((s, g) => s + (g.monto_bs || 0), 0)
 
   const totalDonacionesUsd = (donaciones || []).reduce((s, d) => s + (Number(d.monto_usd) || 0), 0)
   const totalDonacionesBs  = (donaciones || []).reduce((s, d) => s + (Number(d.monto_bs) || 0), 0)
@@ -227,7 +230,7 @@ export async function generarPDFRecibo(
   })
 
   // ── 3. TABLA DE GASTOS COMUNES (Formato Excel Imagen 2) ──
-  const bodyGastos = gastos.map(g => [
+  const bodyGastos = gastosCobrables.map(g => [
     g.descripcion,
     `${fmtBs(g.monto_bs)} Bs`,
     `$ ${fmtUsd(g.monto_usd)}`
@@ -393,8 +396,52 @@ export async function generarPDFRecibo(
     }
   })
 
+  // ── 5b. BLOQUE SEPARADO: GASTOS INFORMATIVOS / PAGOS EXTERNOS (NO SUMAN AL RECIBO) ──
+  if (gastosInformativos.length > 0) {
+    const infoBody: any[] = gastosInformativos.map(g => [
+      g.descripcion,
+      `${fmtBs(g.monto_bs)} Bs`,
+      `$ ${fmtUsd(g.monto_usd)}`
+    ])
+    infoBody.push([
+      {
+        content: 'Egresos cubiertos con cuotas especiales o aportes externos; se muestran para transparencia y no afectan su cuota mensual.',
+        colSpan: 3,
+        styles: { fontStyle: 'italic', fontSize: 6.5, textColor: [7, 89, 133], fillColor: [224, 242, 254] }
+      }
+    ])
+
+    autoTable(doc, {
+      startY: (doc as any).lastAutoTable.finalY + 2.5,
+      margin: { left: 12, right: 12 },
+      tableWidth: 186,
+      theme: 'grid',
+      head: [['GASTOS INFORMATIVOS / PAGOS EXTERNOS (NO SUMAN AL RECIBO)', 'BOLIVARES', 'DOLAR $']],
+      headStyles: {
+        fillColor: [3, 105, 161],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        fontSize: 7.4,
+        halign: 'center',
+        cellPadding: 2.2
+      },
+      styles: { fontSize: 7, cellPadding: 1.7, textColor: [12, 74, 110], lineColor: [186, 230, 253], lineWidth: 0.25 },
+      columnStyles: {
+        0: { cellWidth: 116 },
+        1: { halign: 'right', cellWidth: 42, fontStyle: 'normal' },
+        2: { halign: 'right', cellWidth: 28, fontStyle: 'normal' }
+      },
+      alternateRowStyles: { fillColor: [240, 249, 255] },
+      body: infoBody
+    })
+  }
+
   // ── 6. BANNER DE ADVERTENCIA O SOLVENCIA (Formato Imagen 2) ──
   let currentY = (doc as any).lastAutoTable.finalY + 2.5
+  if (currentY > 245) {
+    doc.addPage()
+    currentY = 14
+  }
   if (pagoInfo?.estado === 'pagado') {
     doc.setFillColor(220, 252, 231)
     doc.setDrawColor(34, 197, 94)

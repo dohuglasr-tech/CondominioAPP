@@ -13,6 +13,7 @@ export interface GastoComun {
   descripcion: string
   categoria?: string
   tipo: 'ordinario' | 'fondo_reserva' | 'extraordinario'
+  es_informativo?: boolean
   monto_usd: number
   monto_bs?: number
   mes_aplicacion: string  // 'YYYY-MM-DD' primer día del mes
@@ -124,6 +125,51 @@ export async function subirComprobanteGasto(
 }
 
 /**
+ * Calcula los totales de gastos separando los cobrables de los gastos informativos
+ * (estos últimos se muestran para transparencia pero no suman al cobro del condominio).
+ */
+export function calcularResumenGastos<T extends { monto_usd?: number | null; monto_bs?: number | null; es_informativo?: boolean | null }>(
+  gastos: T[]
+): {
+  cobrables: T[]
+  informativos: T[]
+  totalCobrableUsd: number
+  totalCobrableBs: number
+  totalInformativoUsd: number
+  totalInformativoBs: number
+} {
+  const cobrables: T[] = []
+  const informativos: T[] = []
+  let totalCobrableUsd = 0
+  let totalCobrableBs = 0
+  let totalInformativoUsd = 0
+  let totalInformativoBs = 0
+
+  for (const g of gastos || []) {
+    const usd = Number(g.monto_usd) || 0
+    const bs = Number(g.monto_bs) || 0
+    if (g.es_informativo) {
+      informativos.push(g)
+      totalInformativoUsd += usd
+      totalInformativoBs += bs
+    } else {
+      cobrables.push(g)
+      totalCobrableUsd += usd
+      totalCobrableBs += bs
+    }
+  }
+
+  return {
+    cobrables,
+    informativos,
+    totalCobrableUsd,
+    totalCobrableBs,
+    totalInformativoUsd,
+    totalInformativoBs,
+  }
+}
+
+/**
  * Obtiene los gastos comunes del mes indicado (o del mes actual si no se indica) con caché de 5 min.
  */
 export async function obtenerGastosMes(mes?: string, forceRefresh = false): Promise<{ data: GastoComun[]; total_usd: number; error: string | null }> {
@@ -135,7 +181,7 @@ export async function obtenerGastosMes(mes?: string, forceRefresh = false): Prom
     async () => {
       const { data, error } = await supabase
         .from('gastos_comunes')
-        .select('id, descripcion, categoria, tipo, monto_usd, monto_bs, mes_aplicacion, fecha_pago, referencia, pagado_por, autorizado_por, notas, factura_url, veces_editado, historial_ediciones, created_at')
+        .select('id, descripcion, categoria, tipo, es_informativo, monto_usd, monto_bs, mes_aplicacion, fecha_pago, referencia, pagado_por, autorizado_por, notas, factura_url, veces_editado, historial_ediciones, created_at')
         .eq('mes_aplicacion', fecha)
         .order('created_at', { ascending: true })
 
@@ -145,9 +191,9 @@ export async function obtenerGastosMes(mes?: string, forceRefresh = false): Prom
       }
 
       const gastos = data ?? []
-      const total = gastos.reduce((sum, g) => sum + Number(g.monto_usd), 0)
+      const { totalCobrableUsd } = calcularResumenGastos(gastos)
 
-      return { data: gastos, total_usd: total, error: null }
+      return { data: gastos, total_usd: totalCobrableUsd, error: null }
     },
     { ttlMs: 5 * 60 * 1000, tags: ['gastos'], forceRefresh }
   )

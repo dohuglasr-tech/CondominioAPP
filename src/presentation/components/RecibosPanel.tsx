@@ -42,7 +42,7 @@ interface ReciboGenerado {
   total_bs: number
   estado: 'pendiente' | 'pagado'
   data_json: {
-    gastos?: Array<{ descripcion: string; monto_usd: number; monto_bs: number; categoria?: string }>
+    gastos?: Array<{ descripcion: string; monto_usd: number; monto_bs: number; categoria?: string; es_informativo?: boolean }>
     cargos_especiales?: Array<{ tipo: string; descripcion: string; monto_usd: number; monto_bs?: number }>
     fondo_reserva_pct?: number
     notas_residentes?: string
@@ -320,6 +320,7 @@ export function RecibosPanel({ onClose }: Props) {
         monto_usd: Number(g.monto_usd) || 0,
         monto_bs: Number(g.monto_bs) || 0,
         categoria: g.categoria,
+        es_informativo: Boolean(g.es_informativo),
       }))
 
       const cargos: ReciboCargoData[] = (recibo.data_json?.cargos_especiales || []).map(c => ({
@@ -1273,7 +1274,10 @@ export function RecibosPanel({ onClose }: Props) {
                       </div>
 
                       {/* Desglose Expandido (Gastos Comunes del Edificio) */}
-                      {isExpanded && (
+                      {isExpanded && (() => {
+                        const gastosCobrablesRec = gastos.filter(g => !g.es_informativo)
+                        const gastosInformativosRec = gastos.filter(g => Boolean(g.es_informativo))
+                        return (
                         <div style={{
                           marginTop: '16px',
                           paddingTop: '16px',
@@ -1281,20 +1285,20 @@ export function RecibosPanel({ onClose }: Props) {
                         }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                             <span style={{ color: 'var(--color-accent, #f97316)', fontSize: '11px', fontWeight: 800, textTransform: 'uppercase' }}>
-                              Gastos Comunes del Edificio ({gastos.length})
+                              Gastos Comunes del Edificio ({gastosCobrablesRec.length})
                             </span>
                             <span style={{ color: '#64748b', fontSize: '11px' }}>
                               Total Edificio: ${fmtUsd(recibo.total_gastos_usd)}
                             </span>
                           </div>
 
-                          {gastos.length === 0 ? (
+                          {gastosCobrablesRec.length === 0 ? (
                             <p style={{ color: '#64748b', fontSize: '12px', margin: 0 }}>
                               No hay gastos detallados registrados en este recibo.
                             </p>
                           ) : (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                              {gastos.map((g, idx) => (
+                              {gastosCobrablesRec.map((g, idx) => (
                                 <div
                                   key={idx}
                                   style={{
@@ -1314,6 +1318,46 @@ export function RecibosPanel({ onClose }: Props) {
                                   </div>
                                 </div>
                               ))}
+                            </div>
+                          )}
+
+                          {gastosInformativosRec.length > 0 && (
+                            <div style={{
+                              marginTop: '12px',
+                              backgroundColor: 'rgba(14, 165, 233, 0.08)',
+                              border: '1px solid rgba(56, 189, 248, 0.28)',
+                              borderRadius: '8px',
+                              padding: '10px 12px'
+                            }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px', flexWrap: 'wrap' }}>
+                                <span style={{ color: '#38bdf8', fontSize: '11px', fontWeight: 800, textTransform: 'uppercase' }}>
+                                  👁️ Gastos Informativos / Pagos Externos (No suman al recibo)
+                                </span>
+                                <span style={{ color: '#7dd3fc', fontSize: '10.5px', fontWeight: 700 }}>
+                                  No afecta tu cuota
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                {gastosInformativosRec.map((g, idx) => (
+                                  <div
+                                    key={idx}
+                                    style={{
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      alignItems: 'center',
+                                      fontSize: '11.5px',
+                                      color: '#cbd5e1',
+                                      gap: '8px'
+                                    }}
+                                  >
+                                    <span>• {g.descripcion}</span>
+                                    <div style={{ display: 'flex', gap: '10px', color: '#7dd3fc', fontWeight: 700, flexShrink: 0 }}>
+                                      <span>Bs. {fmtBs(g.monto_bs)}</span>
+                                      <span>${fmtUsd(g.monto_usd)}</span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
                             </div>
                           )}
 
@@ -1398,7 +1442,8 @@ export function RecibosPanel({ onClose }: Props) {
                             </div>
                           )}
                         </div>
-                      )}
+                        )
+                      })()}
                     </div>
                   )
                 }))}

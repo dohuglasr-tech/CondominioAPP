@@ -12,6 +12,7 @@ import {
   resolverCategoriaServicioPago,
   calcularDesgloseMontosServicio
 } from '../utils/pagoMeta'
+import { calcularResumenGastos } from '../data/gastosService'
 
 function buildFixtureGasData(): GasServicioData {
   return {
@@ -268,5 +269,22 @@ describe('Separación de conceptos financieros: Gas, Condominio y Cuota Extraord
       cuotaExtraBs: 9285.5,
       cuotaExtraUsd: 10
     })
+  })
+})
+
+describe('Gastos informativos (es_informativo)', () => {
+  it('separa los gastos informativos sin sumarlos al total cobrable del condominio', () => {
+    const resumen = calcularResumenGastos([
+      { id: '1', descripcion: 'Corpoelec', monto_usd: 120, monto_bs: 111426, es_informativo: false },
+      { id: '2', descripcion: 'Conserjería', monto_usd: 200, monto_bs: 185710 },
+      { id: '3', descripcion: 'Pago proveedor ascensor (Cuota extraoficial)', monto_usd: 850, monto_bs: 789267.5, es_informativo: true },
+    ])
+
+    expect(resumen.cobrables).toHaveLength(2)
+    expect(resumen.informativos).toHaveLength(1)
+    expect(resumen.totalCobrableUsd).toBe(320)
+    expect(resumen.totalCobrableBs).toBe(297136)
+    expect(resumen.totalInformativoUsd).toBe(850)
+    expect(resumen.totalInformativoBs).toBe(789267.5)
   })
 })
